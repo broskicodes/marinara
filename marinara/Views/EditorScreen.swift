@@ -52,7 +52,9 @@ struct EditorScreen: View {
             store.load()
         }
         .onChange(of: scenePhase) { _, phase in
-            if phase != .active {
+            if phase == .active {
+                store.refreshFromDisk()
+            } else {
                 store.flush()
             }
         }

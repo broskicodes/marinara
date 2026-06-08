@@ -58,7 +58,15 @@ struct NoteEntry: Identifiable, Equatable {
     }
 
     var displayDate: String {
+        updatedDisplayDate
+    }
+
+    var updatedDisplayDate: String {
         Self.displayFormatter.string(from: updatedAt)
+    }
+
+    var createdDisplayDate: String {
+        Self.displayFormatter.string(from: createdAt)
     }
 
     private static func id(from fileName: String) -> UUID? {

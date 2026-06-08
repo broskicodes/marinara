@@ -13,7 +13,7 @@ import AppKit
 
 struct EditorScreen: View {
     @StateObject private var store = EntryStore()
-    @AppStorage("editorColorScheme") private var editorColorScheme = "system"
+    @StateObject private var themePreferenceStore = ThemePreferenceStore()
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.scenePhase) private var scenePhase
 
@@ -41,9 +41,7 @@ struct EditorScreen: View {
 
                 editor(theme: theme, size: proxy.size)
 
-                if showingHistory {
-                    historyOverlay(theme: theme, size: proxy.size)
-                }
+                historyOverlay(theme: theme, size: proxy.size)
 
                 bottomNavHotZone(theme: theme)
             }
@@ -53,9 +51,10 @@ struct EditorScreen: View {
         }
         .onChange(of: scenePhase) { _, phase in
             if phase == .active {
+                themePreferenceStore.refreshFromCloud()
                 store.refreshFromDisk()
             } else {
-                store.flush()
+                store.deactivate()
             }
         }
         .preferredColorScheme(effectiveColorScheme)
@@ -69,7 +68,10 @@ struct EditorScreen: View {
                     set: { store.updateText($0) }
                 ),
                 fontSize: editorFontSize,
-                colorScheme: theme.colorScheme
+                colorScheme: theme.colorScheme,
+                onSwipeLeft: {
+                    openHistory()
+                }
             )
 
             if store.text.isEmpty {
@@ -87,18 +89,29 @@ struct EditorScreen: View {
     }
 
     private func historyOverlay(theme: EditorTheme, size: CGSize) -> some View {
-        HStack(spacing: 0) {
-            Spacer(minLength: 0)
+        let width = historyWidth(for: size)
+
+        return HStack(spacing: 0) {
+            Color.clear
+                .contentShape(Rectangle())
+                .onTapGesture {
+                    closeHistory()
+                }
 
             HistoryPanel(
                 store: store,
                 theme: theme,
-                width: historyWidth(for: size)
+                width: width
             )
-            .transition(.move(edge: .trailing).combined(with: .opacity))
+            .offset(x: showingHistory ? 0 : width + 24)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .animation(.easeInOut(duration: 0.18), value: showingHistory)
+        .clipped()
+        .allowsHitTesting(showingHistory)
+        .animation(historyPanelAnimation, value: showingHistory)
+        #if !os(macOS)
+        .simultaneousGesture(historyCloseGesture)
+        #endif
     }
 
     private func bottomNavHotZone(theme: EditorTheme) -> some View {
@@ -118,12 +131,13 @@ struct EditorScreen: View {
                         showingHistory = false
                     },
                     onHistory: {
-                        withAnimation(.easeInOut(duration: 0.18)) {
+                        withAnimation(historyPanelAnimation) {
                             showingHistory.toggle()
                         }
                     },
                     onToggleTheme: {
-                        editorColorScheme = theme.colorScheme == .dark ? "light" : "dark"
+                        themePreferenceStore.toggle(from: theme.colorScheme)
+                        closeHistory()
                     }
                 )
                 .frame(maxWidth: .infinity, alignment: .trailing)
@@ -138,8 +152,12 @@ struct EditorScreen: View {
         }
         #if !os(macOS)
         .onTapGesture {
-            withAnimation(.easeInOut(duration: 0.18)) {
-                touchNavVisible.toggle()
+            withAnimation(historyPanelAnimation) {
+                if showingHistory {
+                    showingHistory = false
+                } else {
+                    touchNavVisible.toggle()
+                }
             }
         }
         #endif
@@ -155,14 +173,7 @@ struct EditorScreen: View {
     }
 
     private var effectiveColorScheme: ColorScheme {
-        switch editorColorScheme {
-        case "dark":
-            return .dark
-        case "light":
-            return .light
-        default:
-            return colorScheme
-        }
+        themePreferenceStore.preference.effectiveColorScheme(systemColorScheme: colorScheme)
     }
 
     private var bottomNavBottomPadding: CGFloat {
@@ -223,9 +234,50 @@ struct EditorScreen: View {
         #endif
     }
 
+    private var historyPanelAnimation: Animation {
+        .smooth(duration: 0.24)
+    }
+
+    #if !os(macOS)
+    private var historyCloseGesture: some Gesture {
+        DragGesture(minimumDistance: 24)
+            .onEnded { value in
+                let horizontal = value.translation.width
+                guard horizontal > 48,
+                      abs(horizontal) > abs(value.translation.height) else {
+                    return
+                }
+
+                closeHistory()
+            }
+    }
+    #endif
+
     private func toggleFullscreen() {
         #if os(macOS)
         NSApplication.shared.keyWindow?.toggleFullScreen(nil)
         #endif
+    }
+
+    private func openHistory() {
+        #if !os(macOS)
+        guard !showingHistory else {
+            return
+        }
+
+        withAnimation(historyPanelAnimation) {
+            showingHistory = true
+        }
+        #endif
+    }
+
+    private func closeHistory() {
+        guard showingHistory else {
+            return
+        }
+
+        withAnimation(historyPanelAnimation) {
+            showingHistory = false
+        }
     }
 }

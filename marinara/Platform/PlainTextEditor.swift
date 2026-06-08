@@ -14,6 +14,7 @@ struct PlainTextEditor: NSViewRepresentable {
     @Binding var text: String
     let fontSize: CGFloat
     let colorScheme: ColorScheme
+    let onSwipeLeft: () -> Void
 
     func makeNSView(context: Context) -> NSScrollView {
         context.coordinator.updateStyle(fontSize: fontSize, colorScheme: colorScheme)
@@ -257,12 +258,15 @@ struct PlainTextEditor: UIViewRepresentable {
     @Binding var text: String
     let fontSize: CGFloat
     let colorScheme: ColorScheme
+    let onSwipeLeft: () -> Void
 
     func makeUIView(context: Context) -> UITextView {
         context.coordinator.updateStyle(fontSize: fontSize, colorScheme: colorScheme)
+        context.coordinator.updateSwipeHandler(onSwipeLeft)
 
         let textView = UITextView()
         textView.delegate = context.coordinator
+        context.coordinator.textView = textView
         textView.text = text
         textView.backgroundColor = .clear
         textView.textContainer.lineFragmentPadding = 0
@@ -272,12 +276,15 @@ struct PlainTextEditor: UIViewRepresentable {
         textView.keyboardDismissMode = .interactive
         textView.allowsEditingTextAttributes = false
         textView.adjustsFontForContentSizeCategory = false
+        configureSwipeGestures(in: textView, context: context)
         configure(textView)
         return textView
     }
 
     func updateUIView(_ textView: UITextView, context: Context) {
         context.coordinator.updateStyle(fontSize: fontSize, colorScheme: colorScheme)
+        context.coordinator.updateSwipeHandler(onSwipeLeft)
+        context.coordinator.textView = textView
 
         if textView.text != text {
             let selectedRange = textView.selectedRange
@@ -289,7 +296,7 @@ struct PlainTextEditor: UIViewRepresentable {
     }
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(text: $text, fontSize: fontSize, colorScheme: colorScheme)
+        Coordinator(text: $text, fontSize: fontSize, colorScheme: colorScheme, onSwipeLeft: onSwipeLeft)
     }
 
     private func configure(_ textView: UITextView) {
@@ -302,20 +309,52 @@ struct PlainTextEditor: UIViewRepresentable {
         EditorTextStyler.apply(to: textView, fontSize: fontSize, colorScheme: colorScheme)
     }
 
-    final class Coordinator: NSObject, UITextViewDelegate {
+    private func configureSwipeGestures(in textView: UITextView, context: Context) {
+        let leftSwipeGesture = UISwipeGestureRecognizer(
+            target: context.coordinator,
+            action: #selector(Coordinator.handleSwipeLeft(_:))
+        )
+        leftSwipeGesture.direction = .left
+        leftSwipeGesture.cancelsTouchesInView = false
+        leftSwipeGesture.delegate = context.coordinator
+        textView.addGestureRecognizer(leftSwipeGesture)
+
+        let downSwipeGesture = UISwipeGestureRecognizer(
+            target: context.coordinator,
+            action: #selector(Coordinator.handleSwipeDown(_:))
+        )
+        downSwipeGesture.direction = .down
+        downSwipeGesture.cancelsTouchesInView = false
+        downSwipeGesture.delegate = context.coordinator
+        textView.addGestureRecognizer(downSwipeGesture)
+    }
+
+    final class Coordinator: NSObject, UITextViewDelegate, UIGestureRecognizerDelegate {
         @Binding var text: String
+        weak var textView: UITextView?
         private var fontSize: CGFloat
         private var colorScheme: ColorScheme
+        private var onSwipeLeft: () -> Void
 
-        init(text: Binding<String>, fontSize: CGFloat, colorScheme: ColorScheme) {
+        init(
+            text: Binding<String>,
+            fontSize: CGFloat,
+            colorScheme: ColorScheme,
+            onSwipeLeft: @escaping () -> Void
+        ) {
             _text = text
             self.fontSize = fontSize
             self.colorScheme = colorScheme
+            self.onSwipeLeft = onSwipeLeft
         }
 
         func updateStyle(fontSize: CGFloat, colorScheme: ColorScheme) {
             self.fontSize = fontSize
             self.colorScheme = colorScheme
+        }
+
+        func updateSwipeHandler(_ onSwipeLeft: @escaping () -> Void) {
+            self.onSwipeLeft = onSwipeLeft
         }
 
         func textViewDidChange(_ textView: UITextView) {
@@ -347,6 +386,30 @@ struct PlainTextEditor: UIViewRepresentable {
             textView.selectedRange = NSRange(location: cursor, length: 0)
             EditorTextStyler.apply(to: textView, fontSize: fontSize, colorScheme: colorScheme)
             return false
+        }
+
+        @objc func handleSwipeLeft(_ gesture: UISwipeGestureRecognizer) {
+            guard gesture.state == .ended else {
+                return
+            }
+
+            textView?.resignFirstResponder()
+            onSwipeLeft()
+        }
+
+        @objc func handleSwipeDown(_ gesture: UISwipeGestureRecognizer) {
+            guard gesture.state == .ended else {
+                return
+            }
+
+            textView?.resignFirstResponder()
+        }
+
+        func gestureRecognizer(
+            _ gestureRecognizer: UIGestureRecognizer,
+            shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
+        ) -> Bool {
+            true
         }
     }
 }

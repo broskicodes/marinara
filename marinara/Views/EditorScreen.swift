@@ -1,0 +1,229 @@
+//
+//  EditorScreen.swift
+//  marinara
+//
+//  Created by Braeden Hall on 2026-06-07.
+//
+
+import SwiftUI
+
+#if os(macOS)
+import AppKit
+#endif
+
+struct EditorScreen: View {
+    @StateObject private var store = EntryStore()
+    @AppStorage("editorColorScheme") private var editorColorScheme = "system"
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.scenePhase) private var scenePhase
+
+    @State private var showingHistory = false
+    @State private var hoveringBottomZone = false
+    @State private var touchNavVisible = false
+    @State private var hoveringNewEntry = false
+    @State private var hoveringHistory = false
+    @State private var hoveringTheme = false
+
+    private let editorFontSize = EditorTypography.bodyFontSize
+
+    var body: some View {
+        let effectiveColorScheme = effectiveColorScheme
+        let theme = EditorTheme(colorScheme: effectiveColorScheme)
+
+        GeometryReader { proxy in
+            ZStack(alignment: .bottom) {
+                theme.background
+                    .ignoresSafeArea()
+
+                FullscreenShortcutView {
+                    toggleFullscreen()
+                }
+
+                editor(theme: theme, size: proxy.size)
+
+                if showingHistory {
+                    historyOverlay(theme: theme, size: proxy.size)
+                }
+
+                bottomNavHotZone(theme: theme)
+            }
+        }
+        .task {
+            store.load()
+        }
+        .onChange(of: scenePhase) { _, phase in
+            if phase != .active {
+                store.flush()
+            }
+        }
+        .preferredColorScheme(effectiveColorScheme)
+    }
+
+    private func editor(theme: EditorTheme, size: CGSize) -> some View {
+        ZStack(alignment: .topLeading) {
+            PlainTextEditor(
+                text: Binding(
+                    get: { store.text },
+                    set: { store.updateText($0) }
+                ),
+                fontSize: editorFontSize,
+                colorScheme: theme.colorScheme
+            )
+
+            if store.text.isEmpty {
+                Text("whats up?")
+                    .font(.system(size: EditorTypography.titleFontSize(for: editorFontSize), weight: .semibold))
+                    .foregroundStyle(theme.placeholder)
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+            }
+        }
+        .frame(maxWidth: editorWidth(for: size), maxHeight: .infinity)
+        .padding(editorInsets(for: size))
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(theme.background)
+    }
+
+    private func historyOverlay(theme: EditorTheme, size: CGSize) -> some View {
+        HStack(spacing: 0) {
+            Spacer(minLength: 0)
+
+            HistoryPanel(
+                store: store,
+                theme: theme,
+                width: historyWidth(for: size)
+            )
+            .transition(.move(edge: .trailing).combined(with: .opacity))
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .animation(.easeInOut(duration: 0.18), value: showingHistory)
+    }
+
+    private func bottomNavHotZone(theme: EditorTheme) -> some View {
+        ZStack(alignment: .bottom) {
+            Color.clear
+                .contentShape(Rectangle())
+
+            if bottomNavVisible {
+                BottomNav(
+                    theme: theme,
+                    hoveringNewEntry: $hoveringNewEntry,
+                    hoveringHistory: $hoveringHistory,
+                    hoveringTheme: $hoveringTheme,
+                    isDarkMode: theme.colorScheme == .dark,
+                    onNewEntry: {
+                        store.createNewEntry()
+                        showingHistory = false
+                    },
+                    onHistory: {
+                        withAnimation(.easeInOut(duration: 0.18)) {
+                            showingHistory.toggle()
+                        }
+                    },
+                    onToggleTheme: {
+                        editorColorScheme = theme.colorScheme == .dark ? "light" : "dark"
+                    }
+                )
+                .frame(maxWidth: .infinity, alignment: .trailing)
+                .padding(.trailing, bottomNavTrailingPadding)
+                .padding(.bottom, bottomNavBottomPadding)
+                .transition(.opacity)
+            }
+        }
+        .frame(height: 92)
+        .onHover { hovering in
+            hoveringBottomZone = hovering
+        }
+        #if !os(macOS)
+        .onTapGesture {
+            withAnimation(.easeInOut(duration: 0.18)) {
+                touchNavVisible.toggle()
+            }
+        }
+        #endif
+        .animation(.easeInOut(duration: 0.18), value: bottomNavVisible)
+    }
+
+    private var bottomNavVisible: Bool {
+        #if os(macOS)
+        hoveringBottomZone || hoveringNewEntry || hoveringHistory || hoveringTheme
+        #else
+        touchNavVisible || showingHistory
+        #endif
+    }
+
+    private var effectiveColorScheme: ColorScheme {
+        switch editorColorScheme {
+        case "dark":
+            return .dark
+        case "light":
+            return .light
+        default:
+            return colorScheme
+        }
+    }
+
+    private var bottomNavBottomPadding: CGFloat {
+        #if os(macOS)
+        18
+        #else
+        12
+        #endif
+    }
+
+    private var bottomNavTrailingPadding: CGFloat {
+        #if os(macOS)
+        28
+        #else
+        18
+        #endif
+    }
+
+    private func editorInsets(for size: CGSize) -> EdgeInsets {
+        #if os(macOS)
+        return EdgeInsets(
+            top: macEditorTopPadding,
+            leading: 36,
+            bottom: 68,
+            trailing: showingHistory ? historyWidth(for: size) + 36 : 36
+        )
+        #else
+        return EdgeInsets(
+            top: min(max(size.height * 0.08, 34), 72),
+            leading: iosEditorSideMargin,
+            bottom: 106,
+            trailing: iosEditorSideMargin
+        )
+        #endif
+    }
+
+    private var macEditorTopPadding: CGFloat {
+        editorFontSize * 3.3
+    }
+
+    private var iosEditorSideMargin: CGFloat {
+        36
+    }
+
+    private func editorWidth(for size: CGSize) -> CGFloat {
+        #if os(macOS)
+        return min(size.width - 72, 650)
+        #else
+        return min(size.width - 56, 760)
+        #endif
+    }
+
+    private func historyWidth(for size: CGSize) -> CGFloat {
+        #if os(macOS)
+        return min(max(size.width * 0.22, 240), 300)
+        #else
+        return min(size.width * 0.86, 320)
+        #endif
+    }
+
+    private func toggleFullscreen() {
+        #if os(macOS)
+        NSApplication.shared.keyWindow?.toggleFullScreen(nil)
+        #endif
+    }
+}

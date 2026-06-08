@@ -1,0 +1,26 @@
+* text=auto
+
+# Swift and Xcode project files
+*.swift text diff=swift
+*.pbxproj text merge=union
+*.xcworkspacedata text
+*.plist text
+*.json text
+
+# Interface and asset metadata
+*.storyboard text
+*.xib text
+*.strings text
+*.xcassets/** text
+
+# Binary assets
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.icns binary
+*.pdf binary
+*.mov binary
+*.mp4 binary
+*.m4a binary
+*.wav binary

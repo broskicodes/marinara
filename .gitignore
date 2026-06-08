@@ -1,0 +1,38 @@
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+._*
+
+# Xcode user state
+*.xcuserstate
+*.xcscmblueprint
+*.xccheckout
+*.moved-aside
+*.xcodeproj/xcuserdata/
+*.xcworkspace/xcuserdata/
+
+# Xcode build output
+DerivedData/
+build/
+Build/
+*.hmap
+*.ipa
+*.dSYM/
+*.dSYM.zip
+
+# Swift Package Manager
+.build/
+.swiftpm/
+
+# Dependency manager build artifacts
+Carthage/Build/
+Pods/
+
+# Local config and logs
+.env
+.env.*
+!.env.example
+*.log
+*.tmp
+*.swp

@@ -88,8 +88,8 @@ struct HistoryPanel: View {
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .foregroundStyle(theme.primary)
-            .background(theme.primary.opacity(0.07))
+            .foregroundStyle(theme.accent)
+            .background(theme.controlFill)
             .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
             .accessibilityLabel(sortMode.accessibilityLabel)
             .help(sortMode.accessibilityLabel)
@@ -171,7 +171,7 @@ struct HistoryPanel: View {
 
     private func deleteConfirmation(for entry: NoteEntry) -> some View {
         ZStack {
-            Color.black.opacity(theme.colorScheme == .dark ? 0.42 : 0.18)
+            theme.scrim
                 .onTapGesture {
                     dismissDeleteConfirmation()
                 }
@@ -180,7 +180,7 @@ struct HistoryPanel: View {
                 HStack(spacing: 8) {
                     Image(systemName: "trash")
                         .font(.system(size: 14, weight: .semibold))
-                        .foregroundStyle(theme.secondary)
+                        .foregroundStyle(theme.iconFaded)
 
                     Text("Delete entry?")
                         .font(.system(size: 15, weight: .semibold))
@@ -202,7 +202,7 @@ struct HistoryPanel: View {
                     }
                     .buttonStyle(.plain)
                     .foregroundStyle(theme.primary)
-                    .background(theme.primary.opacity(0.08))
+                    .background(theme.controlFill)
                     .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
 
                     Button {
@@ -214,28 +214,22 @@ struct HistoryPanel: View {
                             .padding(.vertical, 8)
                     }
                     .buttonStyle(.plain)
-                    .foregroundStyle(theme.primary)
-                    .background(theme.primary.opacity(0.12))
+                    .foregroundStyle(theme.accent)
+                    .background(theme.controlFill)
                     .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
                 }
             }
             .padding(16)
             .frame(width: max(width - 44, 210))
-            .background(dialogBackground)
+            .background(theme.dialogBackground)
             .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
             .overlay {
                 RoundedRectangle(cornerRadius: 8, style: .continuous)
                     .stroke(theme.separator, lineWidth: 1)
             }
-            .shadow(color: Color.black.opacity(theme.colorScheme == .dark ? 0.36 : 0.16), radius: 22, x: 0, y: 12)
+            .shadow(color: theme.shadow, radius: 22, x: 0, y: 12)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-    }
-
-    private var dialogBackground: Color {
-        theme.colorScheme == .dark
-            ? Color(.sRGB, white: 0.08, opacity: 1)
-            : Color(.sRGB, white: 1, opacity: 1)
     }
 
 }
@@ -301,7 +295,7 @@ private struct HistoryEntryRow: View {
             if isLocked {
                 Image(systemName: "lock.fill")
                     .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(theme.secondary.opacity(0.62))
+                    .foregroundStyle(theme.iconFaded.opacity(0.62))
                     .accessibilityLabel("Locked")
             }
 
@@ -313,7 +307,7 @@ private struct HistoryEntryRow: View {
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .foregroundStyle(theme.secondary)
+            .foregroundStyle(theme.iconFaded)
             .opacity(showInlineDelete && !isLocked ? 1 : 0)
             .allowsHitTesting(showInlineDelete && !isLocked)
             .accessibilityHidden(!showInlineDelete || isLocked)
@@ -338,11 +332,11 @@ private struct HistoryEntryRow: View {
 
             Image(systemName: "trash")
                 .font(.system(size: 16, weight: .semibold))
-                .foregroundStyle(theme.secondary)
+                .foregroundStyle(theme.iconFaded)
                 .frame(width: actionWidth)
                 .frame(maxHeight: .infinity)
                 .accessibilityHidden(true)
-                .background(theme.primary.opacity(0.08))
+                .background(theme.controlFill)
                 .opacity(isLocked ? 0 : 1)
         }
     }
@@ -386,15 +380,15 @@ private struct HistoryEntryRow: View {
 
     private var rowTint: Color {
         if isLocked {
-            return theme.primary.opacity(0.03)
+            return theme.rowLockedFill
         }
 
         if isSelected {
-            return theme.primary.opacity(0.10)
+            return theme.rowSelectedFill
         }
 
         if isHovered {
-            return theme.primary.opacity(0.05)
+            return theme.rowHoveredFill
         }
 
         return .clear

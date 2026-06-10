@@ -50,13 +50,21 @@ struct EditorScreen: View {
             store.load()
         }
         .onChange(of: scenePhase) { _, phase in
-            if phase == .active {
+            switch phase {
+            case .active:
                 themePreferenceStore.refreshFromCloud()
                 store.refreshFromDisk()
-            } else {
-                store.deactivate()
+            case .inactive, .background:
+                store.prepareForScenePause()
+            @unknown default:
+                store.prepareForScenePause()
             }
         }
+        .focusedSceneValue(\.newEntryAction) {
+            createNewEntry()
+        }
+        .tint(theme.accent)
+        .accentColor(theme.accent)
         .preferredColorScheme(effectiveColorScheme)
     }
 
@@ -127,8 +135,7 @@ struct EditorScreen: View {
                     hoveringTheme: $hoveringTheme,
                     isDarkMode: theme.colorScheme == .dark,
                     onNewEntry: {
-                        store.createNewEntry()
-                        showingHistory = false
+                        createNewEntry()
                     },
                     onHistory: {
                         withAnimation(historyPanelAnimation) {
@@ -257,6 +264,11 @@ struct EditorScreen: View {
         #if os(macOS)
         NSApplication.shared.keyWindow?.toggleFullScreen(nil)
         #endif
+    }
+
+    private func createNewEntry() {
+        store.createNewEntry()
+        showingHistory = false
     }
 
     private func openHistory() {

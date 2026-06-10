@@ -17,7 +17,7 @@ struct PlainTextEditor: NSViewRepresentable {
     let onSwipeLeft: () -> Void
 
     func makeNSView(context: Context) -> NSScrollView {
-        context.coordinator.updateStyle(fontSize: fontSize, colorScheme: colorScheme)
+        _ = context.coordinator.updateStyle(fontSize: fontSize, colorScheme: colorScheme)
 
         let scrollView = NSScrollView()
         scrollView.drawsBackground = false
@@ -52,22 +52,27 @@ struct PlainTextEditor: NSViewRepresentable {
             return
         }
 
-        context.coordinator.updateStyle(fontSize: fontSize, colorScheme: colorScheme)
+        let didStyleChange = context.coordinator.updateStyle(fontSize: fontSize, colorScheme: colorScheme)
+        var shouldApplyDisplayStyle = didStyleChange
 
         if textView.string != text {
             let selectedRange = textView.selectedRange()
             textView.string = text
             textView.setSelectedRange(NSRange(location: min(selectedRange.location, (text as NSString).length), length: 0))
+            context.coordinator.noteCurrentText(text)
+            shouldApplyDisplayStyle = true
         }
 
-        configure(textView)
+        if shouldApplyDisplayStyle {
+            configure(textView, applyDisplayStyle: true)
+        }
     }
 
     func makeCoordinator() -> Coordinator {
         Coordinator(text: $text, fontSize: fontSize, colorScheme: colorScheme)
     }
 
-    private func configure(_ textView: NSTextView) {
+    private func configure(_ textView: NSTextView, applyDisplayStyle: Bool = true) {
         textView.isRichText = false
         textView.isAutomaticQuoteSubstitutionEnabled = false
         textView.isAutomaticDashSubstitutionEnabled = false
@@ -81,7 +86,16 @@ struct PlainTextEditor: NSViewRepresentable {
         textView.smartInsertDeleteEnabled = false
         textView.usesFontPanel = false
         textView.backgroundColor = .clear
-        EditorTextStyler.apply(to: textView, fontSize: fontSize, colorScheme: colorScheme)
+        textView.selectedTextAttributes = [
+            .backgroundColor: EditorTheme.selectionBackgroundNSColor(for: colorScheme),
+            .foregroundColor: EditorTheme.selectionTextNSColor(for: colorScheme)
+        ]
+
+        if applyDisplayStyle {
+            EditorTextStyler.apply(to: textView, fontSize: fontSize, colorScheme: colorScheme)
+        } else {
+            EditorTextStyler.updateTypingAttributes(in: textView, fontSize: fontSize, colorScheme: colorScheme)
+        }
     }
 
     final class Coordinator: NSObject, NSTextViewDelegate {
@@ -89,16 +103,24 @@ struct PlainTextEditor: NSViewRepresentable {
         weak var textView: NSTextView?
         private var fontSize: CGFloat
         private var colorScheme: ColorScheme
+        private var previousText: String
 
         init(text: Binding<String>, fontSize: CGFloat, colorScheme: ColorScheme) {
             _text = text
             self.fontSize = fontSize
             self.colorScheme = colorScheme
+            self.previousText = text.wrappedValue
         }
 
-        func updateStyle(fontSize: CGFloat, colorScheme: ColorScheme) {
+        func updateStyle(fontSize: CGFloat, colorScheme: ColorScheme) -> Bool {
+            let didChange = self.fontSize != fontSize || self.colorScheme != colorScheme
             self.fontSize = fontSize
             self.colorScheme = colorScheme
+            return didChange
+        }
+
+        func noteCurrentText(_ text: String) {
+            previousText = text
         }
 
         func textDidChange(_ notification: Notification) {
@@ -106,8 +128,16 @@ struct PlainTextEditor: NSViewRepresentable {
                 return
             }
 
-            text = textView.string
-            EditorTextStyler.apply(to: textView, fontSize: fontSize, colorScheme: colorScheme)
+            let newText = textView.string
+            let shouldApplyDisplayStyle = EditorTextStyler.titleBoundaryChanged(from: previousText, to: newText)
+            previousText = newText
+            text = newText
+
+            if shouldApplyDisplayStyle {
+                EditorTextStyler.apply(to: textView, fontSize: fontSize, colorScheme: colorScheme)
+            } else {
+                EditorTextStyler.updateTypingAttributes(in: textView, fontSize: fontSize, colorScheme: colorScheme)
+            }
         }
 
         func textViewDidChangeSelection(_ notification: Notification) {
@@ -126,7 +156,7 @@ private enum EditorTextStyler {
         let color = textColor(for: colorScheme)
         textView.font = bodyFont
         textView.textColor = color
-        textView.insertionPointColor = color
+        textView.insertionPointColor = EditorTheme.accentNSColor(for: colorScheme)
 
         applyDisplayAttributes(to: textView, fontSize: fontSize, color: color)
         updateTypingAttributes(in: textView, fontSize: fontSize, colorScheme: colorScheme)
@@ -211,9 +241,7 @@ private enum EditorTextStyler {
     }
 
     private static func textColor(for colorScheme: ColorScheme) -> NSColor {
-        colorScheme == .dark
-            ? NSColor(calibratedWhite: 0.90, alpha: 1)
-            : NSColor(calibratedWhite: 0.20, alpha: 1)
+        EditorTheme.textNSColor(for: colorScheme)
     }
 
     private static func titleRange(in text: NSString) -> NSRange {
@@ -235,6 +263,15 @@ private enum EditorTextStyler {
         }
 
         return location <= newlineRange.location
+    }
+
+    static func titleBoundaryChanged(from oldText: String, to newText: String) -> Bool {
+        firstNewlineLocation(in: oldText) != firstNewlineLocation(in: newText)
+    }
+
+    private static func firstNewlineLocation(in text: String) -> Int? {
+        let range = (text as NSString).range(of: "\n")
+        return range.location == NSNotFound ? nil : range.location
     }
 }
 
@@ -261,7 +298,7 @@ struct PlainTextEditor: UIViewRepresentable {
     let onSwipeLeft: () -> Void
 
     func makeUIView(context: Context) -> UITextView {
-        context.coordinator.updateStyle(fontSize: fontSize, colorScheme: colorScheme)
+        _ = context.coordinator.updateStyle(fontSize: fontSize, colorScheme: colorScheme)
         context.coordinator.updateSwipeHandler(onSwipeLeft)
 
         let textView = UITextView()
@@ -282,31 +319,42 @@ struct PlainTextEditor: UIViewRepresentable {
     }
 
     func updateUIView(_ textView: UITextView, context: Context) {
-        context.coordinator.updateStyle(fontSize: fontSize, colorScheme: colorScheme)
+        let didStyleChange = context.coordinator.updateStyle(fontSize: fontSize, colorScheme: colorScheme)
         context.coordinator.updateSwipeHandler(onSwipeLeft)
         context.coordinator.textView = textView
+        var shouldApplyDisplayStyle = didStyleChange
 
         if textView.text != text {
             let selectedRange = textView.selectedRange
             textView.text = text
             textView.selectedRange = NSRange(location: min(selectedRange.location, (text as NSString).length), length: 0)
+            context.coordinator.noteCurrentText(text)
+            shouldApplyDisplayStyle = true
         }
 
-        configure(textView)
+        if shouldApplyDisplayStyle {
+            configure(textView, applyDisplayStyle: true)
+        }
     }
 
     func makeCoordinator() -> Coordinator {
         Coordinator(text: $text, fontSize: fontSize, colorScheme: colorScheme, onSwipeLeft: onSwipeLeft)
     }
 
-    private func configure(_ textView: UITextView) {
+    private func configure(_ textView: UITextView, applyDisplayStyle: Bool = true) {
         textView.autocorrectionType = .no
         textView.autocapitalizationType = .none
         textView.spellCheckingType = .no
         textView.smartDashesType = .no
         textView.smartQuotesType = .no
         textView.smartInsertDeleteType = .no
-        EditorTextStyler.apply(to: textView, fontSize: fontSize, colorScheme: colorScheme)
+        textView.tintColor = EditorTheme.accentUIColor(for: colorScheme)
+
+        if applyDisplayStyle {
+            EditorTextStyler.apply(to: textView, fontSize: fontSize, colorScheme: colorScheme)
+        } else {
+            EditorTextStyler.updateTypingAttributes(in: textView, fontSize: fontSize, colorScheme: colorScheme)
+        }
     }
 
     private func configureSwipeGestures(in textView: UITextView, context: Context) {
@@ -335,6 +383,7 @@ struct PlainTextEditor: UIViewRepresentable {
         private var fontSize: CGFloat
         private var colorScheme: ColorScheme
         private var onSwipeLeft: () -> Void
+        private var previousText: String
 
         init(
             text: Binding<String>,
@@ -346,11 +395,18 @@ struct PlainTextEditor: UIViewRepresentable {
             self.fontSize = fontSize
             self.colorScheme = colorScheme
             self.onSwipeLeft = onSwipeLeft
+            self.previousText = text.wrappedValue
         }
 
-        func updateStyle(fontSize: CGFloat, colorScheme: ColorScheme) {
+        func updateStyle(fontSize: CGFloat, colorScheme: ColorScheme) -> Bool {
+            let didChange = self.fontSize != fontSize || self.colorScheme != colorScheme
             self.fontSize = fontSize
             self.colorScheme = colorScheme
+            return didChange
+        }
+
+        func noteCurrentText(_ text: String) {
+            previousText = text
         }
 
         func updateSwipeHandler(_ onSwipeLeft: @escaping () -> Void) {
@@ -358,8 +414,7 @@ struct PlainTextEditor: UIViewRepresentable {
         }
 
         func textViewDidChange(_ textView: UITextView) {
-            text = textView.text
-            EditorTextStyler.apply(to: textView, fontSize: fontSize, colorScheme: colorScheme)
+            handleLocalTextChange(in: textView)
         }
 
         func textViewDidChangeSelection(_ textView: UITextView) {
@@ -374,18 +429,40 @@ struct PlainTextEditor: UIViewRepresentable {
             guard replacementText == "\n",
                   let prefix = TextEditingRules.bulletContinuationPrefix(in: textView.text, selectedRange: range),
                   !prefix.isEmpty,
-                  let textRange = Range(range, in: textView.text) else {
+                  Range(range, in: textView.text) != nil else {
                 return true
             }
 
-            let nextText = textView.text.replacingCharacters(in: textRange, with: "\n" + prefix)
-            textView.text = nextText
-            text = nextText
+            let insertion = "\n" + prefix
+            textView.textStorage.replaceCharacters(in: range, with: insertion)
 
             let cursor = range.location + 1 + (prefix as NSString).length
             textView.selectedRange = NSRange(location: cursor, length: 0)
-            EditorTextStyler.apply(to: textView, fontSize: fontSize, colorScheme: colorScheme)
+            handleLocalTextChange(
+                in: textView,
+                editedRange: NSRange(location: range.location, length: (insertion as NSString).length)
+            )
             return false
+        }
+
+        private func handleLocalTextChange(in textView: UITextView, editedRange: NSRange? = nil) {
+            let newText = textView.text ?? ""
+            let shouldApplyDisplayStyle = EditorTextStyler.titleBoundaryChanged(from: previousText, to: newText)
+            previousText = newText
+            text = newText
+
+            if shouldApplyDisplayStyle {
+                EditorTextStyler.apply(to: textView, fontSize: fontSize, colorScheme: colorScheme)
+            } else if let editedRange {
+                EditorTextStyler.applyDisplayAttributes(
+                    to: textView,
+                    fontSize: fontSize,
+                    colorScheme: colorScheme,
+                    range: editedRange
+                )
+            } else {
+                EditorTextStyler.updateTypingAttributes(in: textView, fontSize: fontSize, colorScheme: colorScheme)
+            }
         }
 
         @objc func handleSwipeLeft(_ gesture: UISwipeGestureRecognizer) {
@@ -420,9 +497,25 @@ private enum EditorTextStyler {
         let color = textColor(for: colorScheme)
         textView.font = bodyFont
         textView.textColor = color
-        textView.tintColor = color
+        textView.tintColor = EditorTheme.accentUIColor(for: colorScheme)
 
         applyDisplayAttributes(to: textView, fontSize: fontSize, color: color)
+        updateTypingAttributes(in: textView, fontSize: fontSize, colorScheme: colorScheme)
+    }
+
+    static func applyDisplayAttributes(
+        to textView: UITextView,
+        fontSize: CGFloat,
+        colorScheme: ColorScheme,
+        range: NSRange
+    ) {
+        let bodyFont = UIFont.systemFont(ofSize: fontSize)
+        let color = textColor(for: colorScheme)
+        textView.font = bodyFont
+        textView.textColor = color
+        textView.tintColor = EditorTheme.accentUIColor(for: colorScheme)
+
+        applyDisplayAttributes(to: textView, fontSize: fontSize, color: color, targetRange: range)
         updateTypingAttributes(in: textView, fontSize: fontSize, colorScheme: colorScheme)
     }
 
@@ -436,10 +529,20 @@ private enum EditorTextStyler {
         )
     }
 
-    private static func applyDisplayAttributes(to textView: UITextView, fontSize: CGFloat, color: UIColor) {
+    private static func applyDisplayAttributes(
+        to textView: UITextView,
+        fontSize: CGFloat,
+        color: UIColor,
+        targetRange: NSRange? = nil
+    ) {
         let nsText = textView.text as NSString
         let fullRange = NSRange(location: 0, length: nsText.length)
         guard fullRange.length > 0 else {
+            return
+        }
+
+        let displayRange = targetRange.map { NSIntersectionRange($0, fullRange) } ?? fullRange
+        guard displayRange.length > 0 else {
             return
         }
 
@@ -447,10 +550,10 @@ private enum EditorTextStyler {
         textView.textStorage.beginEditing()
         textView.textStorage.setAttributes(
             attributes(font: font(forTitle: false, bodySize: fontSize), color: color, paragraphStyle: paragraphStyle),
-            range: fullRange
+            range: displayRange
         )
 
-        let titleRange = titleRange(in: nsText)
+        let titleRange = NSIntersectionRange(displayRange, titleRange(in: nsText))
         if titleRange.length > 0 {
             textView.textStorage.addAttributes(
                 attributes(font: font(forTitle: true, bodySize: fontSize), color: color, paragraphStyle: paragraphStyle),
@@ -490,9 +593,7 @@ private enum EditorTextStyler {
     }
 
     private static func textColor(for colorScheme: ColorScheme) -> UIColor {
-        colorScheme == .dark
-            ? UIColor(white: 0.90, alpha: 1)
-            : UIColor(white: 0.20, alpha: 1)
+        EditorTheme.textUIColor(for: colorScheme)
     }
 
     private static func titleRange(in text: NSString) -> NSRange {
@@ -514,6 +615,15 @@ private enum EditorTextStyler {
         }
 
         return location <= newlineRange.location
+    }
+
+    static func titleBoundaryChanged(from oldText: String, to newText: String) -> Bool {
+        firstNewlineLocation(in: oldText) != firstNewlineLocation(in: newText)
+    }
+
+    private static func firstNewlineLocation(in text: String) -> Int? {
+        let range = (text as NSString).range(of: "\n")
+        return range.location == NSNotFound ? nil : range.location
     }
 }
 #endif

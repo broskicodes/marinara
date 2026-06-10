@@ -47,8 +47,6 @@ final class ThemePreferenceStore: ObservableObject {
     }
 
     func load() {
-        ubiquitousStore.synchronize()
-
         let storedPreference = preferenceFromCloud() ??
             preferenceFromUserDefaults() ??
             .system
@@ -57,8 +55,6 @@ final class ThemePreferenceStore: ObservableObject {
     }
 
     func refreshFromCloud() {
-        ubiquitousStore.synchronize()
-
         guard let cloudPreference = preferenceFromCloud() else {
             return
         }
@@ -84,7 +80,6 @@ final class ThemePreferenceStore: ObservableObject {
 
         if shouldSyncToCloud {
             ubiquitousStore.set(newPreference.rawValue, forKey: Self.editorColorSchemeKey)
-            ubiquitousStore.synchronize()
         }
     }
 

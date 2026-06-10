@@ -21,7 +21,9 @@ final class EntryStore: ObservableObject {
     private let userDefaults: UserDefaults
     private let ubiquitousStore: NSUbiquitousKeyValueStore
     private let deviceID: String
+    private var startupLoadTask: Task<Void, Never>?
     private var pendingSaveTask: Task<Void, Never>?
+    private var pendingDiskWriteTask: Task<Void, Never>?
     private var pendingReloadTask: Task<Void, Never>?
     private var lockHeartbeatTask: Task<Void, Never>?
     private var directoryPresenter: EntryDirectoryPresenter?
@@ -29,6 +31,10 @@ final class EntryStore: ObservableObject {
     private var storageMode: StorageMode = .local
     private var activeLockEntryID: NoteEntry.ID?
     private var hasLoaded = false
+    private var isLoading = false
+    private var hasUnsavedTextChanges = false
+    private var textRevision = 0
+    private var ignoreDirectoryChangesUntil: Date?
 
     private static let lastSelectedEntryIDKey = "lastSelectedEntryID"
     private static let didMigrateLocalEntriesToICloudKey = "didMigrateLocalEntriesToICloud"
@@ -37,8 +43,11 @@ final class EntryStore: ObservableObject {
     private static let iCloudContainerIdentifier = "iCloud.dev.brhall.marinara"
     private static let entriesDirectoryName = "Marinara"
     private static let documentsDirectoryName = "Documents"
-    private static let lockLeaseDuration: TimeInterval = 45
+    private static let lockLeaseDuration: TimeInterval = 120
     private static let lockHeartbeatInterval: Duration = .seconds(15)
+    private static let entryPreviewReadLimit = 16 * 1024
+    private static let emptyEntryReadChunkSize = 4 * 1024
+    private static let localMutationReloadSuppressionDuration: TimeInterval = 3.0
 
     init(
         fileManager: FileManager = .default,
@@ -77,6 +86,7 @@ final class EntryStore: ObservableObject {
     }
 
     deinit {
+        startupLoadTask?.cancel()
         pendingSaveTask?.cancel()
         pendingReloadTask?.cancel()
         lockHeartbeatTask?.cancel()
@@ -94,31 +104,39 @@ final class EntryStore: ObservableObject {
         }
 
         hasLoaded = true
-        ubiquitousStore.synchronize()
-        configureStorage()
+        isLoading = true
 
-        let loadedEntries = loadEntries()
-            .sorted { lhs, rhs in
-                lhs.updatedAt > rhs.updatedAt
+        let localDirectoryURL = localDirectoryURL
+        let iCloudContainerIdentifier = Self.iCloudContainerIdentifier
+        let documentsDirectoryName = Self.documentsDirectoryName
+        let entriesDirectoryName = Self.entriesDirectoryName
+        let entryPreviewReadLimit = Self.entryPreviewReadLimit
+        let didMigrateLocalEntriesToICloud = userDefaults.bool(forKey: Self.didMigrateLocalEntriesToICloudKey)
+        let lastSelectedEntryID = rememberedSelectedEntryID()
+
+        startupLoadTask = Task.detached(priority: .userInitiated) { [weak self] in
+            let result = EntryFileIO.loadStartupEntries(
+                localDirectoryURL: localDirectoryURL,
+                iCloudContainerIdentifier: iCloudContainerIdentifier,
+                documentsDirectoryName: documentsDirectoryName,
+                entriesDirectoryName: entriesDirectoryName,
+                entryPreviewReadLimit: entryPreviewReadLimit,
+                didMigrateLocalEntriesToICloud: didMigrateLocalEntriesToICloud,
+                lastSelectedEntryID: lastSelectedEntryID
+            )
+
+            guard !Task.isCancelled else {
+                return
             }
 
-        entries = loadedEntries
-        refreshLockedEntryIDs()
-
-        guard !loadedEntries.isEmpty else {
-            createNewEntry(savingCurrentEntry: false)
-            return
-        }
-
-        if let blankEntry = startupBlankEntry(in: loadedEntries) {
-            selectEntry(blankEntry, savingCurrentEntry: false)
-        } else {
-            createNewEntry(savingCurrentEntry: false)
+            await MainActor.run { [weak self] in
+                self?.applyStartupLoad(result)
+            }
         }
     }
 
     func refreshFromDisk() {
-        guard hasLoaded else {
+        guard hasLoaded, !isLoading else {
             return
         }
 
@@ -130,23 +148,33 @@ final class EntryStore: ObservableObject {
         reloadEntriesPreservingSelection()
     }
 
-    func deactivate() {
+    func prepareForScenePause() {
+        // Keep the edit lock leased through transient inactive/background transitions.
+        // If the app is really gone, the heartbeat stops and the lease expires.
         flush()
-        releaseActiveLock()
     }
 
     func updateText(_ newText: String) {
+        guard text != newText else {
+            return
+        }
+
         text = newText
-        updateSelectedEntryPreview(updatedAt: Date())
+        hasUnsavedTextChanges = true
+        textRevision += 1
         scheduleSave()
     }
 
-    func createNewEntry(savingCurrentEntry: Bool = true) {
+    func createNewEntry(
+        savingCurrentEntry: Bool = true,
+        reusingExistingBlankEntry: Bool = true
+    ) {
         if savingCurrentEntry {
             flush()
         }
 
-        if let blankEntry = firstBlankEntry(in: entries),
+        if reusingExistingBlankEntry,
+           let blankEntry = firstBlankEntry(in: entries),
            activateEntry(blankEntry, savingCurrentEntry: false) {
             return
         }
@@ -166,7 +194,9 @@ final class EntryStore: ObservableObject {
         selectedEntryID = newEntry.id
         rememberSelectedEntryID(newEntry.id)
         text = ""
-        saveSelectedEntry()
+        hasUnsavedTextChanges = false
+        textRevision += 1
+        saveSelectedEntry(force: true)
     }
 
     func selectEntry(_ entry: NoteEntry, savingCurrentEntry: Bool = true) {
@@ -215,6 +245,40 @@ final class EntryStore: ObservableObject {
 
     func isEntryLocked(_ entry: NoteEntry) -> Bool {
         lockedEntryIDs.contains(entry.id)
+    }
+
+    private func applyStartupLoad(_ result: StartupLoadResult) {
+        startupLoadTask = nil
+        isLoading = false
+        storageMode = result.storageMode
+        directoryURL = result.directoryURL
+
+        if result.didMigrateLocalEntriesToICloud {
+            userDefaults.set(true, forKey: Self.didMigrateLocalEntriesToICloudKey)
+        }
+
+        entries = result.entries
+        startObservingDirectory()
+        refreshLockedEntryIDs()
+
+        guard !entries.isEmpty else {
+            createNewEntry(savingCurrentEntry: false, reusingExistingBlankEntry: false)
+            return
+        }
+
+        guard let selectedEntryID = result.selectedEntryID,
+              let selectedEntry = entries.first(where: { $0.id == selectedEntryID }),
+              canOpenEntry(selectedEntry),
+              acquireLock(for: selectedEntry.id) else {
+            createNewEntry(savingCurrentEntry: false, reusingExistingBlankEntry: false)
+            return
+        }
+
+        self.selectedEntryID = selectedEntry.id
+        rememberSelectedEntryID(selectedEntry.id)
+        text = result.selectedText ?? ""
+        hasUnsavedTextChanges = false
+        textRevision += 1
     }
 
     private func configureStorage() {
@@ -279,7 +343,7 @@ final class EntryStore: ObservableObject {
         return urls
             .compactMap { url in
                 beginDownloadingUbiquitousItemIfNeeded(at: url)
-                let content = readText(at: url)
+                let content = readTextPrefix(at: url, byteLimit: Self.entryPreviewReadLimit)
                 return NoteEntry.fromFile(url: url, content: content)
             }
     }
@@ -300,13 +364,18 @@ final class EntryStore: ObservableObject {
     }
 
     private func lastSelectedEntry(in entries: [NoteEntry]) -> NoteEntry? {
-        guard let idString = ubiquitousStore.string(forKey: Self.lastSelectedEntryIDKey) ??
-                userDefaults.string(forKey: Self.lastSelectedEntryIDKey),
-              let id = UUID(uuidString: idString) else {
+        guard let id = rememberedSelectedEntryID() else {
             return nil
         }
 
         return entries.first { $0.id == id && canOpenEntry($0) }
+    }
+
+    private func rememberedSelectedEntryID() -> NoteEntry.ID? {
+        let idString = ubiquitousStore.string(forKey: Self.lastSelectedEntryIDKey) ??
+            userDefaults.string(forKey: Self.lastSelectedEntryIDKey)
+
+        return idString.flatMap(UUID.init(uuidString:))
     }
 
     private func startupBlankEntry(in entries: [NoteEntry]) -> NoteEntry? {
@@ -341,6 +410,7 @@ final class EntryStore: ObservableObject {
             refreshActiveLock()
             if forceReload {
                 text = loadText(for: entry)
+                hasUnsavedTextChanges = false
             }
             return true
         }
@@ -368,13 +438,13 @@ final class EntryStore: ObservableObject {
         selectedEntryID = entry.id
         rememberSelectedEntryID(entry.id)
         text = loadText(for: entry)
+        hasUnsavedTextChanges = false
         return true
     }
 
     private func rememberSelectedEntryID(_ id: NoteEntry.ID) {
         userDefaults.set(id.uuidString, forKey: Self.lastSelectedEntryIDKey)
         ubiquitousStore.set(id.uuidString, forKey: Self.lastSelectedEntryIDKey)
-        ubiquitousStore.synchronize()
     }
 
     private func handleLockStoreChange(changedKeys: [String]?) {
@@ -405,7 +475,6 @@ final class EntryStore: ObservableObject {
             return
         }
 
-        ubiquitousStore.synchronize()
         pruneExpiredLocks()
 
         lockedEntryIDs = Set(entries.map(\.id).filter(isLockedByOtherDevice))
@@ -416,8 +485,6 @@ final class EntryStore: ObservableObject {
             startLockHeartbeat(for: entryID)
             return true
         }
-
-        ubiquitousStore.synchronize()
 
         guard !isLockedByOtherDevice(entryID) else {
             return false
@@ -479,7 +546,6 @@ final class EntryStore: ObservableObject {
         if storageMode == .iCloud,
            lockRecord(for: entryID)?.deviceID == deviceID {
             ubiquitousStore.removeObject(forKey: lockKey(for: entryID))
-            ubiquitousStore.synchronize()
         }
 
         if activeLockEntryID == entryID {
@@ -499,7 +565,6 @@ final class EntryStore: ObservableObject {
 
         guard isActiveLock(lock) else {
             ubiquitousStore.removeObject(forKey: lockKey(for: entryID))
-            ubiquitousStore.synchronize()
             return false
         }
 
@@ -524,7 +589,6 @@ final class EntryStore: ObservableObject {
             ubiquitousStore.removeObject(forKey: key)
         }
 
-        ubiquitousStore.synchronize()
     }
 
     private func writeLock(for entryID: NoteEntry.ID) {
@@ -540,7 +604,6 @@ final class EntryStore: ObservableObject {
         }
 
         ubiquitousStore.set(lockString, forKey: lockKey(for: entryID))
-        ubiquitousStore.synchronize()
     }
 
     private func lockRecord(for entryID: NoteEntry.ID) -> EntryLock? {
@@ -574,40 +637,39 @@ final class EntryStore: ObservableObject {
     }
 
     private func isEmptyEntry(_ entry: NoteEntry) -> Bool {
-        loadText(for: entry)
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .isEmpty
+        let url = url(for: entry)
+        beginDownloadingUbiquitousItemIfNeeded(at: url)
+        return isTextFileEmpty(at: url)
     }
 
-    private func saveSelectedEntry() {
+    private func saveSelectedEntry(force: Bool = false) {
+        guard force || hasUnsavedTextChanges else {
+            return
+        }
+
         guard let selectedEntryID,
               let index = entries.firstIndex(where: { $0.id == selectedEntryID }) else {
             return
         }
 
         let now = Date()
+        let revision = textRevision
+        let textToSave = text
         entries[index].updatedAt = now
-        entries[index].preview = NoteEntry.preview(for: text)
+        entries[index].preview = NoteEntry.preview(for: textToSave)
+        entries[index].fileSize = Int64(textToSave.utf8.count)
 
-        let url = url(for: entries[index])
-        do {
-            try text.write(to: url, atomically: true, encoding: .utf8)
-            mirrorToLocalDirectoryIfNeeded(entry: entries[index], text: text)
-        } catch {
-            assertionFailure("Could not save note entry: \(error)")
-        }
-
-        sortEntriesByUpdatedDate()
-    }
-
-    private func updateSelectedEntryPreview(updatedAt: Date) {
-        guard let selectedEntryID,
-              let index = entries.firstIndex(where: { $0.id == selectedEntryID }) else {
-            return
-        }
-
-        entries[index].updatedAt = updatedAt
-        entries[index].preview = NoteEntry.preview(for: text)
+        let primaryURL = url(for: entries[index])
+        let mirrorURL = storageMode == .iCloud
+            ? localDirectoryURL.appendingPathComponent(entries[index].fileName, isDirectory: false)
+            : nil
+        suppressDirectoryReloadForLocalMutation()
+        enqueueDiskWrite(
+            text: textToSave,
+            primaryURL: primaryURL,
+            mirrorURL: mirrorURL,
+            revision: revision
+        )
         sortEntriesByUpdatedDate()
     }
 
@@ -625,14 +687,18 @@ final class EntryStore: ObservableObject {
     }
 
     private func scheduleReloadFromExternalChange() {
-        guard hasLoaded, pendingSaveTask == nil else {
+        guard hasLoaded,
+              pendingSaveTask == nil,
+              !isIgnoringDirectoryChangeFromLocalMutation() else {
             return
         }
 
         pendingReloadTask?.cancel()
         pendingReloadTask = Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(250))
-            guard !Task.isCancelled, self?.pendingSaveTask == nil else {
+            guard !Task.isCancelled,
+                  self?.pendingSaveTask == nil,
+                  self?.isIgnoringDirectoryChangeFromLocalMutation() == false else {
                 return
             }
 
@@ -693,18 +759,15 @@ final class EntryStore: ObservableObject {
     }
 
     private func readText(at url: URL) -> String {
-        (try? String(contentsOf: url, encoding: .utf8)) ?? ""
+        EntryFileIO.readText(at: url)
     }
 
-    private func mirrorToLocalDirectoryIfNeeded(entry: NoteEntry, text: String) {
-        guard storageMode == .iCloud else {
-            return
-        }
+    private func readTextPrefix(at url: URL, byteLimit: Int) -> String {
+        EntryFileIO.readTextPrefix(at: url, byteLimit: byteLimit)
+    }
 
-        ensureDirectoryExists(at: localDirectoryURL)
-
-        let localURL = localDirectoryURL.appendingPathComponent(entry.fileName, isDirectory: false)
-        try? text.write(to: localURL, atomically: true, encoding: .utf8)
+    private func isTextFileEmpty(at url: URL) -> Bool {
+        EntryFileIO.isTextFileEmpty(at: url, chunkSize: Self.emptyEntryReadChunkSize)
     }
 
     private func sortEntriesByUpdatedDate() {
@@ -720,6 +783,7 @@ final class EntryStore: ObservableObject {
         }
 
         do {
+            suppressDirectoryReloadForLocalMutation()
             try fileManager.removeItem(at: url)
         } catch {
             assertionFailure("Could not delete note entry: \(error)")
@@ -729,17 +793,239 @@ final class EntryStore: ObservableObject {
     private func url(for entry: NoteEntry) -> URL {
         directoryURL.appendingPathComponent(entry.fileName, isDirectory: false)
     }
+
+    private func enqueueDiskWrite(
+        text: String,
+        primaryURL: URL,
+        mirrorURL: URL?,
+        revision: Int
+    ) {
+        let previousWriteTask = pendingDiskWriteTask
+
+        pendingDiskWriteTask = Task.detached(priority: .utility) { [weak self, previousWriteTask] in
+            await previousWriteTask?.value
+
+            guard !Task.isCancelled else {
+                return
+            }
+
+            do {
+                try EntryFileIO.writeText(text, to: primaryURL, mirrorURL: mirrorURL)
+                await MainActor.run { [weak self] in
+                    guard let self, self.textRevision == revision else {
+                        return
+                    }
+
+                    self.hasUnsavedTextChanges = false
+                }
+            } catch {
+                assertionFailure("Could not save note entry: \(error)")
+            }
+        }
+    }
+
+    private func suppressDirectoryReloadForLocalMutation() {
+        ignoreDirectoryChangesUntil = Date().addingTimeInterval(Self.localMutationReloadSuppressionDuration)
+    }
+
+    private func isIgnoringDirectoryChangeFromLocalMutation() -> Bool {
+        guard let ignoreDirectoryChangesUntil else {
+            return false
+        }
+
+        if Date() < ignoreDirectoryChangesUntil {
+            return true
+        }
+
+        self.ignoreDirectoryChangesUntil = nil
+        return false
+    }
 }
 
-private enum StorageMode {
+private nonisolated enum StorageMode: Sendable {
     case iCloud
     case local
 }
 
-private struct EntryLock: Codable {
+private nonisolated struct EntryLock: Codable, Sendable {
     let entryID: UUID
     let deviceID: String
     let refreshedAt: Date
+}
+
+private nonisolated struct StartupLoadResult: Sendable {
+    let storageMode: StorageMode
+    let directoryURL: URL
+    let entries: [NoteEntry]
+    let selectedEntryID: NoteEntry.ID?
+    let selectedText: String?
+    let didMigrateLocalEntriesToICloud: Bool
+}
+
+private nonisolated enum EntryFileIO {
+    static func loadStartupEntries(
+        localDirectoryURL: URL,
+        iCloudContainerIdentifier: String,
+        documentsDirectoryName: String,
+        entriesDirectoryName: String,
+        entryPreviewReadLimit: Int,
+        didMigrateLocalEntriesToICloud: Bool,
+        lastSelectedEntryID: NoteEntry.ID?
+    ) -> StartupLoadResult {
+        let fileManager = FileManager.default
+        let cloudContainerURL = fileManager.url(forUbiquityContainerIdentifier: iCloudContainerIdentifier)
+        let storageMode: StorageMode
+        let directoryURL: URL
+
+        if let cloudContainerURL {
+            storageMode = .iCloud
+            directoryURL = cloudContainerURL
+                .appendingPathComponent(documentsDirectoryName, isDirectory: true)
+                .appendingPathComponent(entriesDirectoryName, isDirectory: true)
+        } else {
+            storageMode = .local
+            directoryURL = localDirectoryURL
+        }
+
+        try? fileManager.createDirectory(at: directoryURL, withIntermediateDirectories: true)
+
+        var didMigrate = false
+        if storageMode == .iCloud, !didMigrateLocalEntriesToICloud {
+            didMigrate = migrateLocalEntries(
+                from: localDirectoryURL,
+                to: directoryURL,
+                fileManager: fileManager
+            )
+        }
+
+        let entries = loadEntryMetadata(
+            in: directoryURL,
+            fileManager: fileManager,
+            entryPreviewReadLimit: entryPreviewReadLimit
+        )
+        .sorted { lhs, rhs in
+            lhs.updatedAt > rhs.updatedAt
+        }
+
+        let selectedEntry = startupSelectedEntry(in: entries, lastSelectedEntryID: lastSelectedEntryID)
+        let selectedText = selectedEntry.map {
+            readText(at: directoryURL.appendingPathComponent($0.fileName, isDirectory: false))
+        }
+
+        return StartupLoadResult(
+            storageMode: storageMode,
+            directoryURL: directoryURL,
+            entries: entries,
+            selectedEntryID: selectedEntry?.id,
+            selectedText: selectedText,
+            didMigrateLocalEntriesToICloud: didMigrate
+        )
+    }
+
+    static func readText(at url: URL) -> String {
+        (try? String(contentsOf: url, encoding: .utf8)) ?? ""
+    }
+
+    static func readTextPrefix(at url: URL, byteLimit: Int) -> String {
+        guard let fileHandle = try? FileHandle(forReadingFrom: url) else {
+            return ""
+        }
+
+        defer {
+            try? fileHandle.close()
+        }
+
+        let data = fileHandle.readData(ofLength: byteLimit)
+        return String(decoding: data, as: UTF8.self)
+    }
+
+    static func isTextFileEmpty(at url: URL, chunkSize: Int) -> Bool {
+        guard let fileHandle = try? FileHandle(forReadingFrom: url) else {
+            return true
+        }
+
+        defer {
+            try? fileHandle.close()
+        }
+
+        while true {
+            let data = fileHandle.readData(ofLength: chunkSize)
+            guard !data.isEmpty else {
+                return true
+            }
+
+            let chunk = String(decoding: data, as: UTF8.self)
+            if chunk.contains(where: { !$0.isWhitespace }) {
+                return false
+            }
+        }
+    }
+
+    static func writeText(_ text: String, to primaryURL: URL, mirrorURL: URL?) throws {
+        try text.write(to: primaryURL, atomically: true, encoding: .utf8)
+
+        guard let mirrorURL else {
+            return
+        }
+
+        try FileManager.default.createDirectory(
+            at: mirrorURL.deletingLastPathComponent(),
+            withIntermediateDirectories: true
+        )
+        try text.write(to: mirrorURL, atomically: true, encoding: .utf8)
+    }
+
+    private static func migrateLocalEntries(
+        from localDirectoryURL: URL,
+        to directoryURL: URL,
+        fileManager: FileManager
+    ) -> Bool {
+        let localURLs = entryURLs(in: localDirectoryURL, fileManager: fileManager)
+
+        for localURL in localURLs {
+            let targetURL = directoryURL.appendingPathComponent(localURL.lastPathComponent, isDirectory: false)
+
+            guard !fileManager.fileExists(atPath: targetURL.path) else {
+                continue
+            }
+
+            try? fileManager.copyItem(at: localURL, to: targetURL)
+        }
+
+        return true
+    }
+
+    private static func loadEntryMetadata(
+        in directoryURL: URL,
+        fileManager: FileManager,
+        entryPreviewReadLimit: Int
+    ) -> [NoteEntry] {
+        entryURLs(in: directoryURL, fileManager: fileManager).compactMap { url in
+            let content = readTextPrefix(at: url, byteLimit: entryPreviewReadLimit)
+            return NoteEntry.fromFile(url: url, content: content)
+        }
+    }
+
+    private static func entryURLs(in directoryURL: URL, fileManager: FileManager) -> [URL] {
+        ((try? fileManager.contentsOfDirectory(
+            at: directoryURL,
+            includingPropertiesForKeys: [.creationDateKey, .contentModificationDateKey, .fileSizeKey],
+            options: [.skipsHiddenFiles]
+        )) ?? [])
+        .filter { $0.pathExtension == NoteEntry.fileExtension }
+    }
+
+    private static func startupSelectedEntry(
+        in entries: [NoteEntry],
+        lastSelectedEntryID: NoteEntry.ID?
+    ) -> NoteEntry? {
+        if let lastSelectedEntryID,
+           let lastSelectedEntry = entries.first(where: { $0.id == lastSelectedEntryID && $0.fileSize == 0 }) {
+            return lastSelectedEntry
+        }
+
+        return entries.first { $0.fileSize == 0 }
+    }
 }
 
 private nonisolated final class EntryDirectoryPresenter: NSObject, NSFilePresenter {

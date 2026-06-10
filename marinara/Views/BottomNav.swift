@@ -24,7 +24,7 @@ struct BottomNav: View {
                     .font(.system(size: 13))
             }
             .buttonStyle(.plain)
-            .foregroundStyle(hoveringNewEntry ? theme.primary : theme.secondary)
+            .foregroundStyle(hoveringNewEntry ? theme.accent : theme.iconFaded)
             .onHover { hovering in
                 hoveringNewEntry = hovering
                 PointerCursor.setPointingHand(hovering)
@@ -39,7 +39,7 @@ struct BottomNav: View {
                     .font(.system(size: 13))
             }
             .buttonStyle(.plain)
-            .foregroundStyle(hoveringHistory ? theme.primary : theme.secondary)
+            .foregroundStyle(hoveringHistory ? theme.accent : theme.iconFaded)
             .onHover { hovering in
                 hoveringHistory = hovering
                 PointerCursor.setPointingHand(hovering)
@@ -54,7 +54,7 @@ struct BottomNav: View {
                     .font(.system(size: 13))
             }
             .buttonStyle(.plain)
-            .foregroundStyle(hoveringTheme ? theme.primary : theme.secondary)
+            .foregroundStyle(hoveringTheme ? theme.accent : theme.iconFaded)
             .onHover { hovering in
                 hoveringTheme = hovering
                 PointerCursor.setPointingHand(hovering)

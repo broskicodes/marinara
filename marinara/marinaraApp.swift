@@ -7,6 +7,17 @@
 
 import SwiftUI
 
+struct NewEntryActionKey: FocusedValueKey {
+    typealias Value = () -> Void
+}
+
+extension FocusedValues {
+    var newEntryAction: (() -> Void)? {
+        get { self[NewEntryActionKey.self] }
+        set { self[NewEntryActionKey.self] = newValue }
+    }
+}
+
 @main
 struct marinaraApp: App {
     var body: some Scene {
@@ -18,6 +29,9 @@ struct marinaraApp: App {
         .windowStyle(.hiddenTitleBar)
         .defaultSize(width: 1100, height: 650)
         .windowToolbarStyle(.unifiedCompact)
+        .commands {
+            NewEntryCommands()
+        }
         #else
         WindowGroup {
             ContentView()
@@ -25,3 +39,19 @@ struct marinaraApp: App {
         #endif
     }
 }
+
+#if os(macOS)
+struct NewEntryCommands: Commands {
+    @FocusedValue(\.newEntryAction) private var newEntryAction
+
+    var body: some Commands {
+        CommandGroup(replacing: .newItem) {
+            Button("New Entry") {
+                newEntryAction?()
+            }
+            .keyboardShortcut("n", modifiers: [.command])
+            .disabled(newEntryAction == nil)
+        }
+    }
+}
+#endif

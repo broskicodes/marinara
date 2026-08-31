@@ -10,10 +10,13 @@ import SwiftUI
 struct BottomNav: View {
     let theme: EditorTheme
     @Binding var hoveringNewEntry: Bool
+    @Binding var hoveringMarinate: Bool
     @Binding var hoveringHistory: Bool
     @Binding var hoveringTheme: Bool
     let isDarkMode: Bool
+    let canMarinateEntry: Bool
     let onNewEntry: () -> Void
+    let onMarinateEntry: () -> Void
     let onHistory: () -> Void
     let onToggleTheme: () -> Void
 
@@ -28,6 +31,25 @@ struct BottomNav: View {
             .onHover { hovering in
                 hoveringNewEntry = hovering
                 PointerCursor.setPointingHand(hovering)
+            }
+
+            Text("•")
+                .font(.system(size: 13))
+                .foregroundStyle(theme.separator)
+
+            Button(action: onMarinateEntry) {
+                Text("Marinate")
+                    .font(.system(size: 13))
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(hoveringMarinate && canMarinateEntry ? theme.accent : theme.iconFaded)
+            .disabled(!canMarinateEntry)
+            .opacity(canMarinateEntry ? 1 : 0.45)
+            .help("Marinate Entry")
+            .accessibilityLabel("Marinate Entry")
+            .onHover { hovering in
+                hoveringMarinate = hovering
+                PointerCursor.setPointingHand(hovering && canMarinateEntry)
             }
 
             Text("•")

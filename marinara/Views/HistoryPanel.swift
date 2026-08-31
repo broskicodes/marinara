@@ -12,13 +12,7 @@ struct HistoryPanel: View {
     let theme: EditorTheme
     let width: CGFloat
 
-    @AppStorage("historySortMode") private var historySortMode = HistorySortMode.updated.rawValue
-
     @State private var entryPendingDeletion: NoteEntry?
-
-    private var sortMode: HistorySortMode {
-        HistorySortMode(rawValue: historySortMode) ?? .updated
-    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -34,7 +28,6 @@ struct HistoryPanel: View {
                         HistoryEntryRow(
                             entry: entry,
                             theme: theme,
-                            sortMode: sortMode,
                             isSelected: store.selectedEntryID == entry.id,
                             isLocked: store.isEntryLocked(entry),
                             onSelect: {
@@ -52,7 +45,6 @@ struct HistoryPanel: View {
                 .animation(historyAnimation, value: displayedEntryIDs)
                 .animation(historyAnimation, value: store.selectedEntryID)
                 .animation(historyAnimation, value: store.lockedEntryIDs)
-                .animation(historyAnimation, value: historySortMode)
             }
             .scrollIndicators(.never)
         }
@@ -74,29 +66,10 @@ struct HistoryPanel: View {
     }
 
     private var header: some View {
-        HStack(spacing: 10) {
-            Text("History")
-                .font(.system(size: 13))
-                .foregroundStyle(theme.secondary)
-
-            Spacer(minLength: 0)
-
-            Button(action: toggleSortMode) {
-                Image(systemName: sortMode.iconName)
-                    .font(.system(size: 11))
-                    .frame(width: 28, height: 28)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .foregroundStyle(theme.accent)
-            .background(theme.controlFill)
-            .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-            .accessibilityLabel(sortMode.accessibilityLabel)
-            .help(sortMode.accessibilityLabel)
-            .onHover { hovering in
-                PointerCursor.setPointingHand(hovering)
-            }
-        }
+        Text("History")
+            .font(.system(size: 13))
+            .foregroundStyle(theme.secondary)
+            .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.leading, 16)
         .padding(.trailing, 14)
         .padding(.top, 14)
@@ -112,11 +85,8 @@ struct HistoryPanel: View {
         let sortedEntries = store.entries
             .filter { $0.id != selectedID }
             .sorted { lhs, rhs in
-                let lhsDate = sortMode.date(for: lhs)
-                let rhsDate = sortMode.date(for: rhs)
-
-                if lhsDate != rhsDate {
-                    return lhsDate > rhsDate
+                if lhs.createdAt != rhs.createdAt {
+                    return lhs.createdAt > rhs.createdAt
                 }
 
                 return lhs.id.uuidString < rhs.id.uuidString
@@ -142,12 +112,6 @@ struct HistoryPanel: View {
             insertion: .opacity.combined(with: .move(edge: .top)),
             removal: .opacity.combined(with: .scale(scale: 0.98))
         )
-    }
-
-    private func toggleSortMode() {
-        withAnimation(historyAnimation) {
-            historySortMode = sortMode.toggled.rawValue
-        }
     }
 
     private func showDeleteConfirmation(for entry: NoteEntry) {
@@ -237,7 +201,6 @@ struct HistoryPanel: View {
 private struct HistoryEntryRow: View {
     let entry: NoteEntry
     let theme: EditorTheme
-    let sortMode: HistorySortMode
     let isSelected: Bool
     let isLocked: Bool
     let onSelect: () -> Void
@@ -277,10 +240,22 @@ private struct HistoryEntryRow: View {
                     .lineLimit(1)
                     .foregroundStyle(isLocked ? theme.secondary.opacity(0.62) : theme.primary)
 
-                Text(dateText)
-                    .font(.system(size: 11))
-                    .lineLimit(1)
-                    .foregroundStyle(theme.secondary.opacity(isLocked ? 0.58 : 1))
+                HStack(spacing: 5) {
+                    if let origin = entry.origin {
+                        Image(systemName: origin.scope == .excerpt ? "quote.opening" : "arrow.turn.down.right")
+                            .font(.system(size: 9, weight: .semibold))
+
+                        Text("From \(origin.sourceTitleSnapshot)")
+                            .lineLimit(1)
+
+                        Spacer(minLength: 6)
+                    }
+
+                    Text(entry.createdDisplayDate)
+                        .lineLimit(1)
+                }
+                .font(.system(size: 11))
+                .foregroundStyle(theme.secondary.opacity(isLocked ? 0.58 : 1))
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .contentShape(Rectangle())
@@ -394,54 +369,4 @@ private struct HistoryEntryRow: View {
         return .clear
     }
 
-    private var dateText: String {
-        switch sortMode {
-        case .updated:
-            return entry.updatedDisplayDate
-        case .created:
-            return entry.createdDisplayDate
-        }
-    }
-
-}
-
-private enum HistorySortMode: String {
-    case updated
-    case created
-
-    var toggled: HistorySortMode {
-        switch self {
-        case .updated:
-            return .created
-        case .created:
-            return .updated
-        }
-    }
-
-    var iconName: String {
-        switch self {
-        case .updated:
-            return "clock.arrow.circlepath"
-        case .created:
-            return "calendar"
-        }
-    }
-
-    var accessibilityLabel: String {
-        switch self {
-        case .updated:
-            return "Sorted by Last Modified"
-        case .created:
-            return "Sorted by Created Date"
-        }
-    }
-
-    func date(for entry: NoteEntry) -> Date {
-        switch self {
-        case .updated:
-            return entry.updatedAt
-        case .created:
-            return entry.createdAt
-        }
-    }
 }

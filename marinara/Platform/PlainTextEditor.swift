@@ -15,6 +15,9 @@ struct PlainTextEditor: NSViewRepresentable {
     let fontSize: CGFloat
     let colorScheme: ColorScheme
     let isEditable: Bool
+    let selectionRequest: EditorSelectionRequest?
+    let onSelectionRequestHandled: (UUID) -> Void
+    let onMarinateSelection: (NSRange) -> Void
     let onSwipeLeft: () -> Void
 
     func makeNSView(context: Context) -> NSScrollView {
@@ -28,6 +31,7 @@ struct PlainTextEditor: NSViewRepresentable {
         scrollView.autohidesScrollers = true
 
         let textView = BulletNSTextView()
+        textView.onMarinateSelection = onMarinateSelection
         textView.delegate = context.coordinator
         textView.string = text
         textView.minSize = NSSize(width: 0, height: 0)
@@ -56,6 +60,8 @@ struct PlainTextEditor: NSViewRepresentable {
         }
 
         let didStyleChange = context.coordinator.updateStyle(fontSize: fontSize, colorScheme: colorScheme)
+        context.coordinator.updateSelectionHandler(onSelectionRequestHandled)
+        (textView as? BulletNSTextView)?.onMarinateSelection = onMarinateSelection
         textView.isEditable = isEditable
         var shouldApplyDisplayStyle = didStyleChange
 
@@ -70,10 +76,17 @@ struct PlainTextEditor: NSViewRepresentable {
         if shouldApplyDisplayStyle {
             configure(textView, applyDisplayStyle: true)
         }
+
+        context.coordinator.applySelectionRequest(selectionRequest, to: textView)
     }
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(text: $text, fontSize: fontSize, colorScheme: colorScheme)
+        Coordinator(
+            text: $text,
+            fontSize: fontSize,
+            colorScheme: colorScheme,
+            onSelectionRequestHandled: onSelectionRequestHandled
+        )
     }
 
     private func configure(_ textView: NSTextView, applyDisplayStyle: Bool = true) {
@@ -108,11 +121,19 @@ struct PlainTextEditor: NSViewRepresentable {
         private var fontSize: CGFloat
         private var colorScheme: ColorScheme
         private var previousTitleBoundary: Int?
+        private var lastHandledSelectionRequestID: UUID?
+        private var onSelectionRequestHandled: (UUID) -> Void
 
-        init(text: Binding<String>, fontSize: CGFloat, colorScheme: ColorScheme) {
+        init(
+            text: Binding<String>,
+            fontSize: CGFloat,
+            colorScheme: ColorScheme,
+            onSelectionRequestHandled: @escaping (UUID) -> Void
+        ) {
             _text = text
             self.fontSize = fontSize
             self.colorScheme = colorScheme
+            self.onSelectionRequestHandled = onSelectionRequestHandled
             self.previousTitleBoundary = EditorTextStyler.firstNewlineLocation(in: text.wrappedValue)
         }
 
@@ -125,6 +146,29 @@ struct PlainTextEditor: NSViewRepresentable {
 
         func noteCurrentText(_ text: String) {
             previousTitleBoundary = EditorTextStyler.firstNewlineLocation(in: text)
+        }
+
+        func updateSelectionHandler(_ handler: @escaping (UUID) -> Void) {
+            onSelectionRequestHandled = handler
+        }
+
+        func applySelectionRequest(_ request: EditorSelectionRequest?, to textView: NSTextView) {
+            guard let request, request.id != lastHandledSelectionRequestID else {
+                return
+            }
+
+            let textLength = (textView.string as NSString).length
+            let location = min(max(request.range.location, 0), textLength)
+            let length = min(max(request.range.length, 0), textLength - location)
+            let range = NSRange(location: location, length: length)
+            textView.setSelectedRange(range)
+            textView.scrollRangeToVisible(range)
+            textView.window?.makeFirstResponder(textView)
+            lastHandledSelectionRequestID = request.id
+
+            Task { @MainActor [onSelectionRequestHandled] in
+                onSelectionRequestHandled(request.id)
+            }
         }
 
         func textDidChange(_ notification: Notification) {
@@ -331,6 +375,40 @@ private enum EditorTextStyler {
 }
 
 private final class BulletNSTextView: NSTextView {
+    var onMarinateSelection: ((NSRange) -> Void)?
+
+    override func menu(for event: NSEvent) -> NSMenu? {
+        let menu = super.menu(for: event) ?? NSMenu()
+        let range = selectedRange()
+        guard range.length > 0,
+              Range(range, in: string).map({ String(string[$0]) })?.contains(where: { !$0.isWhitespace }) == true else {
+            return menu
+        }
+
+        if !menu.items.contains(where: { $0.action == #selector(marinateSelectedText(_:)) }) {
+            if !menu.items.isEmpty {
+                menu.addItem(.separator())
+            }
+            let item = NSMenuItem(
+                title: "Marinate",
+                action: #selector(marinateSelectedText(_:)),
+                keyEquivalent: ""
+            )
+            item.target = self
+            menu.addItem(item)
+        }
+        return menu
+    }
+
+    @objc private func marinateSelectedText(_ sender: Any?) {
+        let range = selectedRange()
+        guard range.length > 0 else {
+            return
+        }
+
+        onMarinateSelection?(range)
+    }
+
     override func insertNewline(_ sender: Any?) {
         let prefix = TextEditingRules.bulletContinuationPrefix(in: string, selectedRange: selectedRange())
         super.insertNewline(sender)
@@ -351,11 +429,18 @@ struct PlainTextEditor: UIViewRepresentable {
     let fontSize: CGFloat
     let colorScheme: ColorScheme
     let isEditable: Bool
+    let selectionRequest: EditorSelectionRequest?
+    let onSelectionRequestHandled: (UUID) -> Void
+    let onMarinateSelection: (NSRange) -> Void
     let onSwipeLeft: () -> Void
 
     func makeUIView(context: Context) -> UITextView {
         _ = context.coordinator.updateStyle(fontSize: fontSize, colorScheme: colorScheme)
-        context.coordinator.updateSwipeHandler(onSwipeLeft)
+        context.coordinator.updateHandlers(
+            onSwipeLeft: onSwipeLeft,
+            onSelectionRequestHandled: onSelectionRequestHandled,
+            onMarinateSelection: onMarinateSelection
+        )
 
         let textView = UITextView()
         textView.delegate = context.coordinator
@@ -377,7 +462,11 @@ struct PlainTextEditor: UIViewRepresentable {
 
     func updateUIView(_ textView: UITextView, context: Context) {
         let didStyleChange = context.coordinator.updateStyle(fontSize: fontSize, colorScheme: colorScheme)
-        context.coordinator.updateSwipeHandler(onSwipeLeft)
+        context.coordinator.updateHandlers(
+            onSwipeLeft: onSwipeLeft,
+            onSelectionRequestHandled: onSelectionRequestHandled,
+            onMarinateSelection: onMarinateSelection
+        )
         context.coordinator.textView = textView
         textView.isEditable = isEditable
         var shouldApplyDisplayStyle = didStyleChange
@@ -393,10 +482,19 @@ struct PlainTextEditor: UIViewRepresentable {
         if shouldApplyDisplayStyle {
             configure(textView, applyDisplayStyle: true)
         }
+
+        context.coordinator.applySelectionRequest(selectionRequest, to: textView)
     }
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(text: $text, fontSize: fontSize, colorScheme: colorScheme, onSwipeLeft: onSwipeLeft)
+        Coordinator(
+            text: $text,
+            fontSize: fontSize,
+            colorScheme: colorScheme,
+            onSwipeLeft: onSwipeLeft,
+            onSelectionRequestHandled: onSelectionRequestHandled,
+            onMarinateSelection: onMarinateSelection
+        )
     }
 
     private func configure(_ textView: UITextView, applyDisplayStyle: Bool = true) {
@@ -442,18 +540,25 @@ struct PlainTextEditor: UIViewRepresentable {
         private var fontSize: CGFloat
         private var colorScheme: ColorScheme
         private var onSwipeLeft: () -> Void
+        private var onSelectionRequestHandled: (UUID) -> Void
+        private var onMarinateSelection: (NSRange) -> Void
         private var previousTitleBoundary: Int?
+        private var lastHandledSelectionRequestID: UUID?
 
         init(
             text: Binding<String>,
             fontSize: CGFloat,
             colorScheme: ColorScheme,
-            onSwipeLeft: @escaping () -> Void
+            onSwipeLeft: @escaping () -> Void,
+            onSelectionRequestHandled: @escaping (UUID) -> Void,
+            onMarinateSelection: @escaping (NSRange) -> Void
         ) {
             _text = text
             self.fontSize = fontSize
             self.colorScheme = colorScheme
             self.onSwipeLeft = onSwipeLeft
+            self.onSelectionRequestHandled = onSelectionRequestHandled
+            self.onMarinateSelection = onMarinateSelection
             self.previousTitleBoundary = EditorTextStyler.firstNewlineLocation(in: text.wrappedValue)
         }
 
@@ -468,8 +573,33 @@ struct PlainTextEditor: UIViewRepresentable {
             previousTitleBoundary = EditorTextStyler.firstNewlineLocation(in: text)
         }
 
-        func updateSwipeHandler(_ onSwipeLeft: @escaping () -> Void) {
+        func updateHandlers(
+            onSwipeLeft: @escaping () -> Void,
+            onSelectionRequestHandled: @escaping (UUID) -> Void,
+            onMarinateSelection: @escaping (NSRange) -> Void
+        ) {
             self.onSwipeLeft = onSwipeLeft
+            self.onSelectionRequestHandled = onSelectionRequestHandled
+            self.onMarinateSelection = onMarinateSelection
+        }
+
+        func applySelectionRequest(_ request: EditorSelectionRequest?, to textView: UITextView) {
+            guard let request, request.id != lastHandledSelectionRequestID else {
+                return
+            }
+
+            let textLength = (textView.text as NSString).length
+            let location = min(max(request.range.location, 0), textLength)
+            let length = min(max(request.range.length, 0), textLength - location)
+            let range = NSRange(location: location, length: length)
+            textView.selectedRange = range
+            textView.scrollRangeToVisible(range)
+            textView.becomeFirstResponder()
+            lastHandledSelectionRequestID = request.id
+
+            Task { @MainActor [onSelectionRequestHandled] in
+                onSelectionRequestHandled(request.id)
+            }
         }
 
         func textViewDidChange(_ textView: UITextView) {
@@ -478,6 +608,23 @@ struct PlainTextEditor: UIViewRepresentable {
 
         func textViewDidChangeSelection(_ textView: UITextView) {
             EditorTextStyler.updateTypingAttributes(in: textView, fontSize: fontSize, colorScheme: colorScheme)
+        }
+
+        func textView(
+            _ textView: UITextView,
+            editMenuForTextIn range: NSRange,
+            suggestedActions: [UIMenuElement]
+        ) -> UIMenu? {
+            guard range.length > 0,
+                  Range(range, in: textView.text).map({ String(textView.text[$0]) })?
+                    .contains(where: { !$0.isWhitespace }) == true else {
+                return UIMenu(children: suggestedActions)
+            }
+
+            let marinate = UIAction(title: "Marinate", image: UIImage(systemName: "drop.fill")) { [weak self] _ in
+                self?.onMarinateSelection(range)
+            }
+            return UIMenu(children: suggestedActions + [marinate])
         }
 
         func textView(

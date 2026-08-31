@@ -15,6 +15,7 @@ final class EntryStore: ObservableObject {
     @Published private(set) var text: String = ""
     @Published private(set) var lockedEntryIDs: Set<NoteEntry.ID> = []
     @Published private(set) var isLoadingSelectedEntry = false
+    @Published private(set) var selectionRequest: EditorSelectionRequest?
 
     private let localDirectoryURL: URL
     private var directoryURL: URL
@@ -47,6 +48,7 @@ final class EntryStore: ObservableObject {
     private var needsDiskReload = false
     private var pendingEntryLoad: EntryTextLoadRequest?
     private var activeEntryLoad: EntryTextLoadRequest?
+    private var pendingSourceNavigation: EntryOrigin?
     private var pendingLocalMutations: [NoteEntry.ID: DiskMutationRequest] = [:]
     private var pendingCloudMutations: [NoteEntry.ID: DiskMutationRequest] = [:]
     private var activeLocalMutation: DiskMutationRequest?
@@ -193,6 +195,9 @@ final class EntryStore: ObservableObject {
         savingCurrentEntry: Bool = true,
         reusingExistingBlankEntry: Bool = true
     ) {
+        pendingSourceNavigation = nil
+        selectionRequest = nil
+
         if savingCurrentEntry {
             flush()
         }
@@ -224,7 +229,98 @@ final class EntryStore: ObservableObject {
     }
 
     func selectEntry(_ entry: NoteEntry, savingCurrentEntry: Bool = true) {
+        pendingSourceNavigation = nil
+        selectionRequest = nil
         _ = activateEntry(entry, savingCurrentEntry: savingCurrentEntry)
+    }
+
+    var selectedEntry: NoteEntry? {
+        selectedEntryID.flatMap { id in
+            entries.first { $0.id == id }
+        }
+    }
+
+    var canMarinateCurrentEntry: Bool {
+        selectedEntry != nil &&
+            !isLoadingSelectedEntry &&
+            text.contains(where: { !$0.isWhitespace })
+    }
+
+    func marinateSelection(_ selectedRange: NSRange) {
+        guard let sourceEntry = selectedEntry,
+              !isLoadingSelectedEntry,
+              let origin = EntryOrigin.excerpt(
+                sourceEntryID: sourceEntry.id,
+                sourceText: text,
+                selectedRange: selectedRange
+              ) else {
+            return
+        }
+
+        createDerivedEntry(origin: origin)
+    }
+
+    func marinateCurrentEntry() {
+        guard let sourceEntry = selectedEntry,
+              canMarinateCurrentEntry else {
+            return
+        }
+
+        createDerivedEntry(origin: .fullEntry(
+            sourceEntryID: sourceEntry.id,
+            sourceText: text
+        ))
+    }
+
+    func openSource(for origin: EntryOrigin) {
+        guard let sourceEntry = entries.first(where: { $0.id == origin.sourceEntryID }) else {
+            return
+        }
+
+        pendingSourceNavigation = origin
+        selectionRequest = nil
+
+        guard activateEntry(sourceEntry, savingCurrentEntry: true) else {
+            pendingSourceNavigation = nil
+            return
+        }
+
+        if !isLoadingSelectedEntry {
+            finishSourceNavigationIfPossible()
+        }
+    }
+
+    func consumeSelectionRequest(_ requestID: UUID) {
+        guard selectionRequest?.id == requestID else {
+            return
+        }
+
+        selectionRequest = nil
+    }
+
+    private func createDerivedEntry(origin: EntryOrigin) {
+        flush()
+
+        let newEntry = NoteEntry.create(origin: origin)
+        let previousEntryID = selectedEntryID
+
+        guard acquireLock(for: newEntry.id) else {
+            return
+        }
+
+        if let previousEntryID, previousEntryID != newEntry.id {
+            releaseLock(for: previousEntryID)
+        }
+
+        pendingSourceNavigation = nil
+        selectionRequest = nil
+        entries.insert(newEntry, at: 0)
+        selectedEntryID = newEntry.id
+        rememberSelectedEntryID(newEntry.id)
+        text = ""
+        hasUnsavedTextChanges = false
+        textRevision += 1
+        saveSelectedEntry(force: true)
     }
 
     func deleteEntry(_ entry: NoteEntry) {
@@ -371,8 +467,11 @@ final class EntryStore: ObservableObject {
 
         var mergedEntries = result.entries.filter { !deletedEntryIDs.contains($0.id) }
         var localEntriesToUpload: [NoteEntry] = []
-        for localEntry in entries {
+        for var localEntry in entries {
             if let index = mergedEntries.firstIndex(where: { $0.id == localEntry.id }) {
+                if localEntry.origin == nil {
+                    localEntry.origin = mergedEntries[index].origin
+                }
                 if localEntry.updatedAt >= mergedEntries[index].updatedAt || localEntry.id == selectedEntryID {
                     mergedEntries[index] = localEntry
                     localEntriesToUpload.append(localEntry)
@@ -427,7 +526,8 @@ final class EntryStore: ObservableObject {
                     entryID: entry.id,
                     text: textToUpload,
                     url: url(for: entry),
-                    revision: textRevision
+                    revision: textRevision,
+                    origin: entry.origin
                 ))
             } else {
                 entriesToRead.append(entry)
@@ -470,7 +570,8 @@ final class EntryStore: ObservableObject {
                         entryID: snapshot.entryID,
                         text: textToUpload,
                         url: self.url(for: entry),
-                        revision: self.textRevision
+                        revision: self.textRevision,
+                        origin: entry.origin
                     ))
                 }
             }
@@ -503,7 +604,7 @@ final class EntryStore: ObservableObject {
     }
 
     private func firstBlankEntry(in entries: [NoteEntry]) -> NoteEntry? {
-        entries.first { canOpenEntry($0) && $0.fileSize == 0 }
+        entries.first { canOpenEntry($0) && $0.fileSize == 0 && $0.origin == nil }
     }
 
     private func canOpenEntry(_ entry: NoteEntry) -> Bool {
@@ -777,7 +878,8 @@ final class EntryStore: ObservableObject {
             entryID: selectedEntryID,
             text: textToSave,
             url: localURL,
-            revision: revision
+            revision: revision,
+            origin: entries[index].origin
         ))
 
         if storageMode == .iCloud {
@@ -786,7 +888,8 @@ final class EntryStore: ObservableObject {
                 entryID: selectedEntryID,
                 text: textToSave,
                 url: url(for: entries[index]),
-                revision: revision
+                revision: revision,
+                origin: entries[index].origin
             ))
         }
         sortEntriesByUpdatedDate()
@@ -956,6 +1059,7 @@ final class EntryStore: ObservableObject {
                         text: selectedText,
                         url: localURL,
                         revision: textRevision,
+                        origin: selectedEntry.origin,
                         modificationDate: selectedEntry.updatedAt
                     ))
                 }
@@ -1043,9 +1147,24 @@ final class EntryStore: ObservableObject {
         isLoadingSelectedEntry = activeEntryLoad?.entryID == selectedEntryID ||
             pendingEntryLoad?.entryID == selectedEntryID
 
+        if !isLoadingSelectedEntry {
+            finishSourceNavigationIfPossible()
+        }
+
         if request.cloudURL != nil {
             scheduleReloadFromExternalChange()
         }
+    }
+
+    private func finishSourceNavigationIfPossible() {
+        guard let origin = pendingSourceNavigation,
+              selectedEntryID == origin.sourceEntryID,
+              !isLoadingSelectedEntry else {
+            return
+        }
+
+        pendingSourceNavigation = nil
+        selectionRequest = EditorSelectionRequest(range: origin.selectionRange(in: text))
     }
 
     private func enqueueLocalMutation(_ mutation: DiskMutationRequest) {
@@ -1229,6 +1348,7 @@ private nonisolated struct DiskMutationRequest: Sendable {
     let text: String?
     let url: URL
     let revision: Int?
+    let origin: EntryOrigin?
     let modificationDate: Date?
 
     static func write(
@@ -1236,6 +1356,7 @@ private nonisolated struct DiskMutationRequest: Sendable {
         text: String,
         url: URL,
         revision: Int,
+        origin: EntryOrigin?,
         modificationDate: Date? = nil
     ) -> DiskMutationRequest {
         DiskMutationRequest(
@@ -1243,6 +1364,7 @@ private nonisolated struct DiskMutationRequest: Sendable {
             text: text,
             url: url,
             revision: revision,
+            origin: origin,
             modificationDate: modificationDate
         )
     }
@@ -1253,8 +1375,19 @@ private nonisolated struct DiskMutationRequest: Sendable {
             text: nil,
             url: url,
             revision: nil,
+            origin: nil,
             modificationDate: nil
         )
+    }
+}
+
+private nonisolated struct EntryFileMetadata: Codable, Sendable {
+    let schemaVersion: Int
+    let origin: EntryOrigin
+
+    init(origin: EntryOrigin) {
+        self.schemaVersion = 1
+        self.origin = origin
     }
 }
 
@@ -1269,6 +1402,7 @@ private nonisolated enum EntryFileIO {
 
         let entries = loadEntryMetadata(
             in: localDirectoryURL,
+            localDirectoryURL: localDirectoryURL,
             fileManager: fileManager,
             storageMode: .local,
             entryPreviewReadLimit: entryPreviewReadLimit
@@ -1327,6 +1461,7 @@ private nonisolated enum EntryFileIO {
 
         let entries = loadEntryMetadata(
             in: directoryURL,
+            localDirectoryURL: localDirectoryURL,
             fileManager: fileManager,
             storageMode: storageMode,
             entryPreviewReadLimit: entryPreviewReadLimit
@@ -1357,6 +1492,7 @@ private nonisolated enum EntryFileIO {
         let fileManager = FileManager.default
         let entries = loadEntryMetadata(
             in: directoryURL,
+            localDirectoryURL: localDirectoryURL,
             fileManager: fileManager,
             storageMode: storageMode,
             entryPreviewReadLimit: entryPreviewReadLimit
@@ -1425,14 +1561,26 @@ private nonisolated enum EntryFileIO {
         do {
             if let text = mutation.text {
                 try writeText(text, to: mutation.url)
+                if let origin = mutation.origin {
+                    try writeMetadata(
+                        EntryFileMetadata(origin: origin),
+                        to: metadataURL(for: mutation.url)
+                    )
+                }
                 if let modificationDate = mutation.modificationDate {
                     try FileManager.default.setAttributes(
                         [.modificationDate: modificationDate],
                         ofItemAtPath: mutation.url.path
                     )
                 }
-            } else if FileManager.default.fileExists(atPath: mutation.url.path) {
-                try FileManager.default.removeItem(at: mutation.url)
+            } else {
+                let metadataURL = metadataURL(for: mutation.url)
+                if FileManager.default.fileExists(atPath: mutation.url.path) {
+                    try FileManager.default.removeItem(at: mutation.url)
+                }
+                if FileManager.default.fileExists(atPath: metadataURL.path) {
+                    try FileManager.default.removeItem(at: metadataURL)
+                }
             }
             return nil
         } catch {
@@ -1465,6 +1613,17 @@ private nonisolated enum EntryFileIO {
         try text.write(to: url, atomically: true, encoding: .utf8)
     }
 
+    private static func writeMetadata(_ metadata: EntryFileMetadata, to url: URL) throws {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        let data = try encoder.encode(metadata)
+        try FileManager.default.createDirectory(
+            at: url.deletingLastPathComponent(),
+            withIntermediateDirectories: true
+        )
+        try data.write(to: url, options: .atomic)
+    }
+
     private static func migrateLocalEntries(
         from localDirectoryURL: URL,
         to directoryURL: URL,
@@ -1474,19 +1633,24 @@ private nonisolated enum EntryFileIO {
 
         for localURL in localURLs {
             let targetURL = directoryURL.appendingPathComponent(localURL.lastPathComponent, isDirectory: false)
-
-            guard !fileManager.fileExists(atPath: targetURL.path) else {
-                continue
+            if !fileManager.fileExists(atPath: targetURL.path) {
+                try? fileManager.copyItem(at: localURL, to: targetURL)
             }
 
-            try? fileManager.copyItem(at: localURL, to: targetURL)
+            let localMetadataURL = metadataURL(for: localURL)
+            let targetMetadataURL = metadataURL(for: targetURL)
+            if fileManager.fileExists(atPath: localMetadataURL.path),
+               !fileManager.fileExists(atPath: targetMetadataURL.path) {
+                try? fileManager.copyItem(at: localMetadataURL, to: targetMetadataURL)
+            }
         }
 
-        return true
+        return !localURLs.isEmpty
     }
 
     private static func loadEntryMetadata(
         in directoryURL: URL,
+        localDirectoryURL: URL,
         fileManager: FileManager,
         storageMode: StorageMode,
         entryPreviewReadLimit: Int
@@ -1494,8 +1658,59 @@ private nonisolated enum EntryFileIO {
         entryURLs(in: directoryURL, fileManager: fileManager).compactMap { url in
             startDownloadingIfNeeded(url, storageMode: storageMode, fileManager: fileManager)
             let content = readTextPrefix(at: url, byteLimit: entryPreviewReadLimit)
-            return NoteEntry.fromFile(url: url, content: content)
+            let origin = loadOrigin(
+                for: url,
+                localDirectoryURL: localDirectoryURL,
+                storageMode: storageMode,
+                fileManager: fileManager
+            )
+            return NoteEntry.fromFile(url: url, content: content, origin: origin)
         }
+    }
+
+    private static func loadOrigin(
+        for entryURL: URL,
+        localDirectoryURL: URL,
+        storageMode: StorageMode,
+        fileManager: FileManager
+    ) -> EntryOrigin? {
+        let primaryMetadataURL = metadataURL(for: entryURL)
+        startDownloadingIfNeeded(primaryMetadataURL, storageMode: storageMode, fileManager: fileManager)
+
+        if let metadata = readMetadata(at: primaryMetadataURL) {
+            if storageMode == .iCloud {
+                let localMetadataURL = localDirectoryURL.appendingPathComponent(
+                    primaryMetadataURL.lastPathComponent,
+                    isDirectory: false
+                )
+                try? writeMetadata(metadata, to: localMetadataURL)
+            }
+            return metadata.origin
+        }
+
+        guard storageMode == .iCloud else {
+            return nil
+        }
+
+        let localMetadataURL = localDirectoryURL.appendingPathComponent(
+            primaryMetadataURL.lastPathComponent,
+            isDirectory: false
+        )
+        return readMetadata(at: localMetadataURL)?.origin
+    }
+
+    private static func readMetadata(at url: URL) -> EntryFileMetadata? {
+        guard let data = try? Data(contentsOf: url) else {
+            return nil
+        }
+
+        return try? JSONDecoder().decode(EntryFileMetadata.self, from: data)
+    }
+
+    private static func metadataURL(for entryURL: URL) -> URL {
+        entryURL
+            .deletingPathExtension()
+            .appendingPathExtension("meta.json")
     }
 
     private static func startDownloadingIfNeeded(
@@ -1528,7 +1743,8 @@ private nonisolated enum EntryFileIO {
             return lastSelectedEntry
         }
 
-        return entries.first { $0.fileSize == 0 }
+        return entries.first { $0.fileSize == 0 && $0.origin == nil } ??
+            entries.first { $0.fileSize == 0 }
     }
 }
 

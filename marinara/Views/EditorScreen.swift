@@ -21,6 +21,7 @@ struct EditorScreen: View {
     @State private var hoveringBottomZone = false
     @State private var touchNavVisible = false
     @State private var hoveringNewEntry = false
+    @State private var hoveringMarinate = false
     @State private var hoveringHistory = false
     @State private var hoveringTheme = false
 
@@ -69,38 +70,113 @@ struct EditorScreen: View {
     }
 
     private func editor(theme: EditorTheme, size: CGSize) -> some View {
-        ZStack(alignment: .topLeading) {
-            PlainTextEditor(
-                text: Binding(
-                    get: { store.text },
-                    set: { store.updateText($0) }
-                ),
-                fontSize: editorFontSize,
-                colorScheme: theme.colorScheme,
-                isEditable: !store.isLoadingSelectedEntry,
-                onSwipeLeft: {
-                    openHistory()
-                }
-            )
-
-            if store.isLoadingSelectedEntry {
-                ProgressView()
-                    .controlSize(.small)
-                    .tint(theme.placeholder)
-                    .allowsHitTesting(false)
-                    .accessibilityLabel("Loading entry")
-            } else if store.text.isEmpty {
-                Text("whats up?")
-                    .font(.system(size: EditorTypography.titleFontSize(for: editorFontSize), weight: .semibold))
-                    .foregroundStyle(theme.placeholder)
-                    .allowsHitTesting(false)
-                    .accessibilityHidden(true)
+        VStack(alignment: .leading, spacing: 18) {
+            if let origin = store.selectedEntry?.origin {
+                sourceCard(for: origin, theme: theme)
             }
+
+            ZStack(alignment: .topLeading) {
+                PlainTextEditor(
+                    text: Binding(
+                        get: { store.text },
+                        set: { store.updateText($0) }
+                    ),
+                    fontSize: editorFontSize,
+                    colorScheme: theme.colorScheme,
+                    isEditable: !store.isLoadingSelectedEntry,
+                    selectionRequest: store.selectionRequest,
+                    onSelectionRequestHandled: { requestID in
+                        store.consumeSelectionRequest(requestID)
+                    },
+                    onMarinateSelection: { range in
+                        store.marinateSelection(range)
+                    },
+                    onSwipeLeft: {
+                        openHistory()
+                    }
+                )
+
+                if store.isLoadingSelectedEntry {
+                    ProgressView()
+                        .controlSize(.small)
+                        .tint(theme.placeholder)
+                        .allowsHitTesting(false)
+                        .accessibilityLabel("Loading entry")
+                } else if store.text.isEmpty {
+                    Text("whats up?")
+                        .font(.system(size: EditorTypography.titleFontSize(for: editorFontSize), weight: .semibold))
+                        .foregroundStyle(theme.placeholder)
+                        .allowsHitTesting(false)
+                        .accessibilityHidden(true)
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .frame(maxWidth: editorWidth(for: size), maxHeight: .infinity)
         .padding(editorInsets(for: size))
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(theme.background)
+    }
+
+    private func sourceCard(for origin: EntryOrigin, theme: EditorTheme) -> some View {
+        let sourceEntry = store.entries.first { $0.id == origin.sourceEntryID }
+        let sourceIsLocked = sourceEntry.map(store.isEntryLocked) ?? false
+        let canOpenSource = sourceEntry != nil && !sourceIsLocked
+
+        return Button {
+            store.openSource(for: origin)
+        } label: {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 7) {
+                    Image(systemName: origin.scope == .excerpt ? "quote.opening" : "doc.text")
+                        .font(.system(size: 11, weight: .semibold))
+
+                    Text(origin.scope == .excerpt ? "MARINATED PASSAGE" : "MARINATED ENTRY")
+                        .font(.system(size: 10, weight: .semibold))
+                        .tracking(0.8)
+
+                    Spacer(minLength: 8)
+
+                    if canOpenSource {
+                        Image(systemName: "arrow.up.left")
+                            .font(.system(size: 10, weight: .semibold))
+                    } else {
+                        Text(sourceIsLocked ? "Source in use" : "Source deleted")
+                            .font(.system(size: 10, weight: .medium))
+                    }
+                }
+                .foregroundStyle(theme.accent)
+
+                if let excerpt = origin.excerpt {
+                    Text(excerpt)
+                        .font(.system(size: 13))
+                        .lineLimit(3)
+                        .multilineTextAlignment(.leading)
+                        .foregroundStyle(theme.primary)
+                }
+
+                Text("From \(origin.sourceTitleSnapshot)")
+                    .font(.system(size: 11))
+                    .lineLimit(1)
+                    .foregroundStyle(theme.secondary)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 13)
+            .padding(.vertical, 11)
+            .background(theme.controlFill)
+            .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
+            .overlay {
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    .stroke(theme.separator, lineWidth: 1)
+            }
+        }
+        .buttonStyle(.plain)
+        .disabled(!canOpenSource)
+        .accessibilityLabel("From \(origin.sourceTitleSnapshot)")
+        .help(canOpenSource ? "Open Source Entry" : "Source entry unavailable")
+        .onHover { hovering in
+            PointerCursor.setPointingHand(hovering && canOpenSource)
+        }
     }
 
     private func historyOverlay(theme: EditorTheme, size: CGSize) -> some View {
@@ -138,11 +214,16 @@ struct EditorScreen: View {
                 BottomNav(
                     theme: theme,
                     hoveringNewEntry: $hoveringNewEntry,
+                    hoveringMarinate: $hoveringMarinate,
                     hoveringHistory: $hoveringHistory,
                     hoveringTheme: $hoveringTheme,
                     isDarkMode: theme.colorScheme == .dark,
+                    canMarinateEntry: store.canMarinateCurrentEntry,
                     onNewEntry: {
                         createNewEntry()
+                    },
+                    onMarinateEntry: {
+                        marinateCurrentEntry()
                     },
                     onHistory: {
                         withAnimation(historyPanelAnimation) {
@@ -180,7 +261,7 @@ struct EditorScreen: View {
 
     private var bottomNavVisible: Bool {
         #if os(macOS)
-        hoveringBottomZone || hoveringNewEntry || hoveringHistory || hoveringTheme
+        hoveringBottomZone || hoveringNewEntry || hoveringMarinate || hoveringHistory || hoveringTheme
         #else
         touchNavVisible || showingHistory
         #endif
@@ -275,6 +356,11 @@ struct EditorScreen: View {
 
     private func createNewEntry() {
         store.createNewEntry()
+        showingHistory = false
+    }
+
+    private func marinateCurrentEntry() {
+        store.marinateCurrentEntry()
         showingHistory = false
     }
 

@@ -14,6 +14,7 @@ struct PlainTextEditor: NSViewRepresentable {
     @Binding var text: String
     let fontSize: CGFloat
     let colorScheme: ColorScheme
+    let isEditable: Bool
     let onSwipeLeft: () -> Void
 
     func makeNSView(context: Context) -> NSScrollView {
@@ -38,7 +39,9 @@ struct PlainTextEditor: NSViewRepresentable {
         textView.textContainer?.heightTracksTextView = false
         textView.textContainer?.lineFragmentPadding = 0
         textView.textContainerInset = .zero
+        textView.isEditable = isEditable
         textView.allowsUndo = true
+        textView.undoManager?.levelsOfUndo = 100
         textView.importsGraphics = false
         configure(textView)
 
@@ -53,6 +56,7 @@ struct PlainTextEditor: NSViewRepresentable {
         }
 
         let didStyleChange = context.coordinator.updateStyle(fontSize: fontSize, colorScheme: colorScheme)
+        textView.isEditable = isEditable
         var shouldApplyDisplayStyle = didStyleChange
 
         if textView.string != text {
@@ -103,13 +107,13 @@ struct PlainTextEditor: NSViewRepresentable {
         weak var textView: NSTextView?
         private var fontSize: CGFloat
         private var colorScheme: ColorScheme
-        private var previousText: String
+        private var previousTitleBoundary: Int?
 
         init(text: Binding<String>, fontSize: CGFloat, colorScheme: ColorScheme) {
             _text = text
             self.fontSize = fontSize
             self.colorScheme = colorScheme
-            self.previousText = text.wrappedValue
+            self.previousTitleBoundary = EditorTextStyler.firstNewlineLocation(in: text.wrappedValue)
         }
 
         func updateStyle(fontSize: CGFloat, colorScheme: ColorScheme) -> Bool {
@@ -120,7 +124,7 @@ struct PlainTextEditor: NSViewRepresentable {
         }
 
         func noteCurrentText(_ text: String) {
-            previousText = text
+            previousTitleBoundary = EditorTextStyler.firstNewlineLocation(in: text)
         }
 
         func textDidChange(_ notification: Notification) {
@@ -129,12 +133,22 @@ struct PlainTextEditor: NSViewRepresentable {
             }
 
             let newText = textView.string
-            let shouldApplyDisplayStyle = EditorTextStyler.titleBoundaryChanged(from: previousText, to: newText)
-            previousText = newText
+            let newTitleBoundary = EditorTextStyler.firstNewlineLocation(in: newText)
+            let restyleRange = EditorTextStyler.titleRestyleRange(
+                from: previousTitleBoundary,
+                to: newTitleBoundary,
+                textLength: newText.utf16.count
+            )
+            previousTitleBoundary = newTitleBoundary
             text = newText
 
-            if shouldApplyDisplayStyle {
-                EditorTextStyler.apply(to: textView, fontSize: fontSize, colorScheme: colorScheme)
+            if let restyleRange {
+                EditorTextStyler.applyDisplayAttributes(
+                    to: textView,
+                    fontSize: fontSize,
+                    colorScheme: colorScheme,
+                    range: restyleRange
+                )
             } else {
                 EditorTextStyler.updateTypingAttributes(in: textView, fontSize: fontSize, colorScheme: colorScheme)
             }
@@ -162,6 +176,22 @@ private enum EditorTextStyler {
         updateTypingAttributes(in: textView, fontSize: fontSize, colorScheme: colorScheme)
     }
 
+    static func applyDisplayAttributes(
+        to textView: NSTextView,
+        fontSize: CGFloat,
+        colorScheme: ColorScheme,
+        range: NSRange
+    ) {
+        let color = textColor(for: colorScheme)
+        applyDisplayAttributes(
+            to: textView,
+            fontSize: fontSize,
+            color: color,
+            targetRange: range
+        )
+        updateTypingAttributes(in: textView, fontSize: fontSize, colorScheme: colorScheme)
+    }
+
     static func updateTypingAttributes(in textView: NSTextView, fontSize: CGFloat, colorScheme: ColorScheme) {
         let color = textColor(for: colorScheme)
         let isTitle = isTitleInsertionPoint(textView.selectedRange(), in: textView.string)
@@ -172,7 +202,12 @@ private enum EditorTextStyler {
         )
     }
 
-    private static func applyDisplayAttributes(to textView: NSTextView, fontSize: CGFloat, color: NSColor) {
+    private static func applyDisplayAttributes(
+        to textView: NSTextView,
+        fontSize: CGFloat,
+        color: NSColor,
+        targetRange: NSRange? = nil
+    ) {
         guard let textStorage = textView.textStorage else {
             return
         }
@@ -180,6 +215,11 @@ private enum EditorTextStyler {
         let nsText = textView.string as NSString
         let fullRange = NSRange(location: 0, length: nsText.length)
         guard fullRange.length > 0 else {
+            return
+        }
+
+        let displayRange = targetRange.map { NSIntersectionRange($0, fullRange) } ?? fullRange
+        guard displayRange.length > 0 else {
             return
         }
 
@@ -198,10 +238,10 @@ private enum EditorTextStyler {
         textStorage.beginEditing()
         textStorage.setAttributes(
             attributes(font: font(forTitle: false, bodySize: fontSize), color: color, paragraphStyle: paragraphStyle),
-            range: fullRange
+            range: displayRange
         )
 
-        let titleRange = titleRange(in: nsText)
+        let titleRange = NSIntersectionRange(displayRange, titleRange(in: nsText))
         if titleRange.length > 0 {
             textStorage.addAttributes(
                 attributes(font: font(forTitle: true, bodySize: fontSize), color: color, paragraphStyle: paragraphStyle),
@@ -251,27 +291,42 @@ private enum EditorTextStyler {
     }
 
     private static func isTitleInsertionPoint(_ range: NSRange, in text: String) -> Bool {
-        let nsText = text as NSString
-        guard nsText.length > 0 else {
+        let textLength = text.utf16.count
+        guard textLength > 0 else {
             return true
         }
 
-        let location = min(max(range.location, 0), nsText.length)
-        let newlineRange = nsText.range(of: "\n")
-        guard newlineRange.location != NSNotFound else {
+        let location = min(max(range.location, 0), textLength)
+        guard let newlineLocation = firstNewlineLocation(in: text) else {
             return true
         }
 
-        return location <= newlineRange.location
+        return location <= newlineLocation
     }
 
-    static func titleBoundaryChanged(from oldText: String, to newText: String) -> Bool {
-        firstNewlineLocation(in: oldText) != firstNewlineLocation(in: newText)
+    static func titleRestyleRange(
+        from oldBoundary: Int?,
+        to newBoundary: Int?,
+        textLength: Int
+    ) -> NSRange? {
+        guard oldBoundary != newBoundary else {
+            return nil
+        }
+
+        guard let oldBoundary, let newBoundary else {
+            return NSRange(location: 0, length: textLength)
+        }
+
+        return NSRange(location: 0, length: min(max(oldBoundary, newBoundary), textLength))
     }
 
-    private static func firstNewlineLocation(in text: String) -> Int? {
-        let range = (text as NSString).range(of: "\n")
-        return range.location == NSNotFound ? nil : range.location
+    static func firstNewlineLocation(in text: String) -> Int? {
+        let utf16 = text.utf16
+        guard let index = utf16.firstIndex(of: 10) else {
+            return nil
+        }
+
+        return utf16.distance(from: utf16.startIndex, to: index)
     }
 }
 
@@ -295,6 +350,7 @@ struct PlainTextEditor: UIViewRepresentable {
     @Binding var text: String
     let fontSize: CGFloat
     let colorScheme: ColorScheme
+    let isEditable: Bool
     let onSwipeLeft: () -> Void
 
     func makeUIView(context: Context) -> UITextView {
@@ -308,6 +364,7 @@ struct PlainTextEditor: UIViewRepresentable {
         textView.backgroundColor = .clear
         textView.textContainer.lineFragmentPadding = 0
         textView.textContainerInset = .zero
+        textView.isEditable = isEditable
         textView.alwaysBounceVertical = true
         textView.showsVerticalScrollIndicator = false
         textView.keyboardDismissMode = .interactive
@@ -322,6 +379,7 @@ struct PlainTextEditor: UIViewRepresentable {
         let didStyleChange = context.coordinator.updateStyle(fontSize: fontSize, colorScheme: colorScheme)
         context.coordinator.updateSwipeHandler(onSwipeLeft)
         context.coordinator.textView = textView
+        textView.isEditable = isEditable
         var shouldApplyDisplayStyle = didStyleChange
 
         if textView.text != text {
@@ -348,6 +406,7 @@ struct PlainTextEditor: UIViewRepresentable {
         textView.smartDashesType = .no
         textView.smartQuotesType = .no
         textView.smartInsertDeleteType = .no
+        textView.undoManager?.levelsOfUndo = 100
         textView.tintColor = EditorTheme.accentUIColor(for: colorScheme)
 
         if applyDisplayStyle {
@@ -383,7 +442,7 @@ struct PlainTextEditor: UIViewRepresentable {
         private var fontSize: CGFloat
         private var colorScheme: ColorScheme
         private var onSwipeLeft: () -> Void
-        private var previousText: String
+        private var previousTitleBoundary: Int?
 
         init(
             text: Binding<String>,
@@ -395,7 +454,7 @@ struct PlainTextEditor: UIViewRepresentable {
             self.fontSize = fontSize
             self.colorScheme = colorScheme
             self.onSwipeLeft = onSwipeLeft
-            self.previousText = text.wrappedValue
+            self.previousTitleBoundary = EditorTextStyler.firstNewlineLocation(in: text.wrappedValue)
         }
 
         func updateStyle(fontSize: CGFloat, colorScheme: ColorScheme) -> Bool {
@@ -406,7 +465,7 @@ struct PlainTextEditor: UIViewRepresentable {
         }
 
         func noteCurrentText(_ text: String) {
-            previousText = text
+            previousTitleBoundary = EditorTextStyler.firstNewlineLocation(in: text)
         }
 
         func updateSwipeHandler(_ onSwipeLeft: @escaping () -> Void) {
@@ -447,12 +506,22 @@ struct PlainTextEditor: UIViewRepresentable {
 
         private func handleLocalTextChange(in textView: UITextView, editedRange: NSRange? = nil) {
             let newText = textView.text ?? ""
-            let shouldApplyDisplayStyle = EditorTextStyler.titleBoundaryChanged(from: previousText, to: newText)
-            previousText = newText
+            let newTitleBoundary = EditorTextStyler.firstNewlineLocation(in: newText)
+            let restyleRange = EditorTextStyler.titleRestyleRange(
+                from: previousTitleBoundary,
+                to: newTitleBoundary,
+                textLength: newText.utf16.count
+            )
+            previousTitleBoundary = newTitleBoundary
             text = newText
 
-            if shouldApplyDisplayStyle {
-                EditorTextStyler.apply(to: textView, fontSize: fontSize, colorScheme: colorScheme)
+            if let restyleRange {
+                EditorTextStyler.applyDisplayAttributes(
+                    to: textView,
+                    fontSize: fontSize,
+                    colorScheme: colorScheme,
+                    range: restyleRange
+                )
             } else if let editedRange {
                 EditorTextStyler.applyDisplayAttributes(
                     to: textView,
@@ -603,27 +672,42 @@ private enum EditorTextStyler {
     }
 
     private static func isTitleInsertionPoint(_ range: NSRange, in text: String) -> Bool {
-        let nsText = text as NSString
-        guard nsText.length > 0 else {
+        let textLength = text.utf16.count
+        guard textLength > 0 else {
             return true
         }
 
-        let location = min(max(range.location, 0), nsText.length)
-        let newlineRange = nsText.range(of: "\n")
-        guard newlineRange.location != NSNotFound else {
+        let location = min(max(range.location, 0), textLength)
+        guard let newlineLocation = firstNewlineLocation(in: text) else {
             return true
         }
 
-        return location <= newlineRange.location
+        return location <= newlineLocation
     }
 
-    static func titleBoundaryChanged(from oldText: String, to newText: String) -> Bool {
-        firstNewlineLocation(in: oldText) != firstNewlineLocation(in: newText)
+    static func titleRestyleRange(
+        from oldBoundary: Int?,
+        to newBoundary: Int?,
+        textLength: Int
+    ) -> NSRange? {
+        guard oldBoundary != newBoundary else {
+            return nil
+        }
+
+        guard let oldBoundary, let newBoundary else {
+            return NSRange(location: 0, length: textLength)
+        }
+
+        return NSRange(location: 0, length: min(max(oldBoundary, newBoundary), textLength))
     }
 
-    private static func firstNewlineLocation(in text: String) -> Int? {
-        let range = (text as NSString).range(of: "\n")
-        return range.location == NSNotFound ? nil : range.location
+    static func firstNewlineLocation(in text: String) -> Int? {
+        let utf16 = text.utf16
+        guard let index = utf16.firstIndex(of: 10) else {
+            return nil
+        }
+
+        return utf16.distance(from: utf16.startIndex, to: index)
     }
 }
 #endif

@@ -77,12 +77,19 @@ struct EditorScreen: View {
                 ),
                 fontSize: editorFontSize,
                 colorScheme: theme.colorScheme,
+                isEditable: !store.isLoadingSelectedEntry,
                 onSwipeLeft: {
                     openHistory()
                 }
             )
 
-            if store.text.isEmpty {
+            if store.isLoadingSelectedEntry {
+                ProgressView()
+                    .controlSize(.small)
+                    .tint(theme.placeholder)
+                    .allowsHitTesting(false)
+                    .accessibilityLabel("Loading entry")
+            } else if store.text.isEmpty {
                 Text("whats up?")
                     .font(.system(size: EditorTypography.titleFontSize(for: editorFontSize), weight: .semibold))
                     .foregroundStyle(theme.placeholder)
